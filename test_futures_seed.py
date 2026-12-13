@@ -134,7 +134,7 @@ check("chain carries VWAP deviation, depth imbalance, OI day range", abs(r["vs_v
 print("signal book records the futures read (signal only)")
 import inspect
 check("maybe_issue accepts fut", "fut" in inspect.signature(oc.SignalBook.maybe_issue).parameters)
-check("module version / health", oc.MODULE_VERSION == "2.5.0" and "futures_buildup" in oc.module_health()["analytics"])
+check("module version / health", oc.MODULE_VERSION == "2.6.0" and "futures_buildup" in oc.module_health()["analytics"])
 print(f"\n{passed}/{passed + failed} checks passed")
 if __name__ == "__main__":
     raise SystemExit(1 if failed else 0)
