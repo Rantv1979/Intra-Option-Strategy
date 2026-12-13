@@ -1,11 +1,13 @@
 """
-Replay backtest of the momentum option-call strategy on Kite Connect history (PAPER only, no orders).
+Replay backtest of the three option-call setups (Momentum, Fib 0.50 reversal, 5m Scalp) on Kite Connect history (PAPER only, no orders).
 
 What it does
   For each past trading day it replays 5-minute bars of the index and of the option contracts, and runs the SAME code the live
-  scanner uses: momentum_view -> analyze -> intraday levels -> research -> SignalBook.maybe_issue / update. So the entries,
-  stop (25% of premium), T1 (+1R, stop to cost), T2 (+2R), index stop, reversal exits, 3:00 PM exit, daily caps and costs are
-  the live rules, not a re-implementation.
+  scanner uses: momentum_view / fib_reversal_view / scalp_view -> analyze -> intraday levels -> SignalBook.maybe_issue /
+  maybe_issue_fib / maybe_issue_scalp / update. So each setup's entries, stops, targets, index stop, exits, daily caps and costs
+  are the live rules, not a re-implementation.
+  By default every setup is replayed in its OWN book, so one setup's open call never blocks another: that measures each setup's
+  edge. `combined=True` puts them in one book, which is how the live scanner behaves (one open call per index).
 
 What Kite can and cannot give (read this before trusting the numbers)
   * Kite lists only LIVE option contracts. Contracts of expiries that are already over are gone, so a past day is replayed on
@@ -18,6 +20,8 @@ What Kite can and cannot give (read this before trusting the numbers)
     target the STOP is assumed first). Fills are at the stop/target price, gap-downs at the bar open, plus the SignalBook's
     slippage and statutory charges.
   * The 60 s confirmation becomes one extra 5-minute bar (`confirm="next-bar"`) or none (`"immediate"`).
+  * The scalp is judged on 5-minute bars: live it is checked every few seconds, so its real entries, stops and time exits
+    will differ more than those of the slower setups. Fib pivot levels use the previous day's 5-minute high / low / last close.
   * Futures build-up, VIX and quote extras are NOT replayed (expired futures are not available): they are forward-test only.
   * The sample is whatever Kite still lists (typically days to a few weeks): treat win-rate as indicative, not proven.
 """
@@ -27,6 +31,7 @@ import time
 
 import pandas as pd
 
+import market_context as mc
 import option_chain as oc
 
 IST = oc.IST
@@ -34,6 +39,10 @@ BAR_S = 300
 WINDOW_STRIKES = 12          # chain window around ATM at each bar (same as the live scan)
 FETCH_MARGIN_STRIKES = 12    # contract history fetched for [day low, day high] +/- this many strikes
 FIRST_BAR = dt.time(9, 15)
+SETUPS = ("Momentum", oc.FIB_CALL_SETUP, oc.SCALP_SETUP)
+SETUP_ALIASES = {"momentum": SETUPS[0], "fib": SETUPS[1], "scalp": SETUPS[2]}
+MIN_JUDGE_TRADES = 30        # fewer closed trades than this: too few to say whether a setup makes money
+SLIPPAGE_STRESS = (0.5, 1.0) # net P&L is also shown as if slippage had been this many rupees per unit, each way
 
 
 def _naive(ts):
@@ -92,28 +101,37 @@ def _last_of_day(hist, day):
 
 
 def run_backtest(kite, indices=("NIFTY", "SENSEX"), days=10, max_dte=7, expiry_rank=0, confirm="next-bar", intrabar=True,
-                 assumed_spread_pct=0.5, slippage_per_unit=None, cost_per_lot=None, progress=None, now=None, stop=None):
+                 assumed_spread_pct=0.5, slippage_per_unit=None, cost_per_lot=None, progress=None, now=None, stop=None,
+                 setups=SETUPS, combined=False):
     """Returns {'trades': DataFrame, 'summary': dict, 'by_index', 'by_exit', 'by_day': DataFrames, 'coverage': DataFrame,
     'notes': [str], 'params': dict}. `progress(text)` is called with status text; `stop()` -> True cancels (partial result)."""
     say = progress or (lambda s: None)
     now = now or dt.datetime.now(IST)
     pace = {}
     notes, cover_rows = [], []
+    setups = [s for s in SETUPS if s in set(setups)]          # the live order: momentum, then Fib, then scalp
+    if not setups:
+        raise ValueError(f"no known setup selected (choose from {', '.join(SETUPS)})")
     saved_confirm = oc.CALL_CONFIRM_S
     oc.CALL_CONFIRM_S = BAR_S if confirm == "next-bar" else 0
     try:
         return _run(kite, indices, days, max_dte, expiry_rank, intrabar, assumed_spread_pct, slippage_per_unit, cost_per_lot,
                     say, now, pace, notes, cover_rows, stop, dict(indices=list(indices), days=days, max_dte=max_dte,
                                                                   expiry_rank=expiry_rank, confirm=confirm, intrabar=intrabar,
-                                                                  assumed_spread_pct=assumed_spread_pct))
+                                                                  assumed_spread_pct=assumed_spread_pct,
+                                                                  setups=", ".join(setups), combined=combined))
     finally:
         oc.CALL_CONFIRM_S = saved_confirm
 
 
 def _run(kite, indices, days, max_dte, expiry_rank, intrabar, spread_pct, slip, cost_per_lot, say, now, pace, notes, cover_rows,
          stop, params):
-    book = oc.SignalBook(None, estimated_cost_per_lot=cost_per_lot, slippage_per_unit=slip)
-    book._save = lambda: None
+    setups = params["setups"].split(", ")
+    books = []                                                  # [(SignalBook, setups it may issue)]
+    for group in ([setups] if params["combined"] else [[s] for s in setups]):
+        book = oc.SignalBook(None, estimated_cost_per_lot=cost_per_lot, slippage_per_unit=slip)
+        book._save = lambda: None
+        books.append((book, group))
     meta = {}
     for index in indices:
         cfg = oc.INDEX_CONFIG[index]
@@ -151,7 +169,7 @@ def _run(kite, indices, days, max_dte, expiry_rank, intrabar, spread_pct, slip, 
                        "candles": [c for _, c in rows]}
         notes.append(f"{index}: replaying {len(use_days)} day(s) on expiry {expiry:%d %b %Y} (rank {expiry_rank})")
     if not meta:
-        return _finish(book, cover_rows, notes, params)
+        return _finish(books, cover_rows, notes, params)
 
     # ---- contract history (one call per contract, cached for the whole run)
     for index, m in meta.items():
@@ -169,7 +187,7 @@ def _run(kite, indices, days, max_dte, expiry_rank, intrabar, spread_pct, slip, 
         for i, tok in enumerate(sorted(need), 1):
             if stop and stop():
                 notes.append("stopped by user while loading history")
-                return _finish(book, cover_rows, notes, params)
+                return _finish(books, cover_rows, notes, params)
             say(f"{index}: option history {i}/{len(need)}")
             try:
                 m["hist"][tok] = _contract_history(kite, tok, start, end, pace)
@@ -182,11 +200,11 @@ def _run(kite, indices, days, max_dte, expiry_rank, intrabar, spread_pct, slip, 
             notes.append("stopped by user")
             break
         say(f"Replaying {day:%d %b %Y} ({n_day}/{len(day_set)})")
-        _replay_day(book, meta, day, max_dte, intrabar, spread_pct, cover_rows, notes)
-    return _finish(book, cover_rows, notes, params)
+        _replay_day(books, meta, day, max_dte, intrabar, spread_pct, cover_rows, notes)
+    return _finish(books, cover_rows, notes, params)
 
 
-def _replay_day(book, meta, day, max_dte, intrabar, spread_pct, cover_rows, notes):
+def _replay_day(books, meta, day, max_dte, intrabar, spread_pct, cover_rows, notes):
     live = {}
     for index, m in meta.items():
         if day not in m["use_days"]:
@@ -211,6 +229,8 @@ def _replay_day(book, meta, day, max_dte, intrabar, spread_pct, cover_rows, note
         sub = m["contracts"]
         live[index] = {"m": m, "dte": dte, "bars": bars, "frames": frames, "prev_close": prev_close, "prev_oi": prev_oi,
                        "prev_close_idx": prev_close_idx, "snap": oc.SnapshotStore(), "n_atm": 0,
+                       "pivots": mc.fib_pivots(max(float(c["high"]) for _, c in m["by_day"][prev_day]),
+                                               min(float(c["low"]) for _, c in m["by_day"][prev_day]), prev_close_idx),
                        "meta_by_token": {int(r["instrument_token"]): r for _, r in sub.iterrows()}}
     if not live:
         return
@@ -228,38 +248,54 @@ def _replay_day(book, meta, day, max_dte, intrabar, spread_pct, cover_rows, note
         for index, v in live.items():
             if i >= len(v["bars"]):
                 continue
-            _step(book, index, v, i, moms, intrabar, spread_pct)
+            _step(books, index, v, i, moms, intrabar, spread_pct)
     # anything still open at the end of the day is closed at its last price
     for index, v in live.items():
-        for sig in book.open_calls(index):
-            if sig["date"] == str(day):
-                book._close(sig, "EOD (replay end)", sig.get("last_ltp"), v.get("now") or dt.datetime.now(IST))
+        for book, _ in books:
+            for sig in book.open_calls(index):
+                if sig["date"] == str(day):
+                    book._close(sig, "EOD (replay end)", sig.get("last_ltp"), v.get("now") or dt.datetime.now(IST))
         cover_rows.append({"day": day, "index": index, "dte": v["dte"], "bars": len(v["bars"]), "bars_with_atm": v["n_atm"], "note": ""})
 
 
-def _step(book, index, v, i, moms, intrabar, spread_pct):
+def _intrabar_exits(book, index, v, st, now_i):
+    """Stops / targets from the bar's own high and low."""
+    for sig in book.open_calls(index):
+        row = v["meta_by_token"]
+        tok = next((t for t, r in row.items() if r["tradingsymbol"] == sig["symbol"]), None)
+        f = v["frames"].get(tok)
+        if f is None or st not in f.index or pd.isna(f.at[st, "close"]):
+            continue
+        hi, lo, op = float(f.at[st, "high"]), float(f.at[st, "low"]), float(f.at[st, "open"])
+        if lo <= sig["sl_now"]:
+            fill = sig["sl_now"] if op >= sig["sl_now"] else op          # a gap through the stop fills at the open
+            book._close(sig, "TRAIL EXIT (cost)" if sig["t1_hit"] else "SL HIT", fill, now_i)
+        elif hi >= sig["t2"]:
+            book._close(sig, "TARGET 2", sig["t2"], now_i)
+        elif hi >= sig["t1"] and not sig["t1_hit"]:
+            sig["t1_hit"], sig["sl_now"], sig["status"] = True, sig["entry"], "OPEN (T1 hit, SL at cost)"
+        sig["high"] = max(sig["high"], hi)
+
+
+def _fib_levels(v, view):
+    """The same confluence levels the live app passes to fib_reversal_view: OI walls, zones and previous-day pivots."""
+    levels = {name: view[key] for name, key in (("OI support", "support"), ("OI resistance", "resistance"),
+                                                ("Support zone", "support_level"), ("Resistance zone", "resistance_level"))
+              if view.get(key)}
+    piv = v["pivots"] or {}
+    levels.update({f"Pivot {k}": piv[k] for k in ("P", "R1", "S1", "R2", "S2") if piv.get(k)})
+    return levels or None
+
+
+def _step(books, index, v, i, moms, intrabar, spread_pct):
     m, cfg = v["m"], v["m"]["cfg"]
     st, c = v["bars"][i]
     now_i = v["now"]
     spot = float(c["close"])
     atm = oc.atm_strike(spot, m["strikes"])
-    # ---- intrabar stops / targets from the bar's own high and low (before the bar-close logic)
-    if intrabar:
-        for sig in book.open_calls(index):
-            row = v["meta_by_token"]
-            tok = next((t for t, r in row.items() if r["tradingsymbol"] == sig["symbol"]), None)
-            f = v["frames"].get(tok)
-            if f is None or st not in f.index or pd.isna(f.at[st, "close"]):
-                continue
-            hi, lo, op = float(f.at[st, "high"]), float(f.at[st, "low"]), float(f.at[st, "open"])
-            if lo <= sig["sl_now"]:
-                fill = sig["sl_now"] if op >= sig["sl_now"] else op          # a gap through the stop fills at the open
-                book._close(sig, "TRAIL EXIT (cost)" if sig["t1_hit"] else "SL HIT", fill, now_i)
-            elif hi >= sig["t2"]:
-                book._close(sig, "TARGET 2", sig["t2"], now_i)
-            elif hi >= sig["t1"] and not sig["t1_hit"]:
-                sig["t1_hit"], sig["sl_now"], sig["status"] = True, sig["entry"], "OPEN (T1 hit, SL at cost)"
-            sig["high"] = max(sig["high"], hi)
+    if intrabar:                                                # before the bar-close logic
+        for book, _ in books:
+            _intrabar_exits(book, index, v, st, now_i)
     # ---- the chain at this bar
     quotes, win = {}, []
     for tok, r in v["meta_by_token"].items():
@@ -289,9 +325,23 @@ def _step(book, index, v, i, moms, intrabar, spread_pct):
     oc.apply_levels(view, oc.intraday_levels(v["hist_c"], spot, now_i, view.get("support"), view.get("resistance")))
     mom = moms.get(index)
     peer = oc.peer_summary({k: mm.get("direction") for k, mm in moms.items()}, index, (mom or {}).get("direction"))
-    book.update(index, chain, spot, view, now_i, mom)
+    fib = scalp = None
     if has_atm:
-        book.maybe_issue(index, m["expiry"], view, chain, spot, atm, cfg["step"], now_i, mom, peer)
+        if any(oc.FIB_CALL_SETUP in group for _, group in books):
+            fib = oc.fib_reversal_view(v["hist_c"], now_i, _fib_levels(v, view))
+        if any(oc.SCALP_SETUP in group for _, group in books):
+            scalp = oc.scalp_view(v["hist_c"], now_i, oc.MOM_SCALE.get(index, 1.0))
+    args = (view, chain, spot, atm, cfg["step"], now_i, mom)
+    for book, group in books:
+        book.update(index, chain, spot, view, now_i, mom)
+        if not has_atm:
+            continue
+        if "Momentum" in group:
+            book.maybe_issue(index, m["expiry"], *args, peer)
+        if fib and oc.FIB_CALL_SETUP in group:
+            book.maybe_issue_fib(index, m["expiry"], fib, *args)
+        if scalp and oc.SCALP_SETUP in group:
+            book.maybe_issue_scalp(index, m["expiry"], scalp, *args)
 
 
 # ----------------------------------------------------------------------------------------------- results
@@ -305,8 +355,32 @@ def _group(df, col):
     return out.reset_index()
 
 
-def _finish(book, cover_rows, notes, params):
-    sigs = [s for s in book.signals]
+def _by_setup(done, setups, base_slip):
+    """One row per replayed setup (also those with no trade): the net edge after costs, and how it holds up with worse fills."""
+    rows = []
+    for setup in setups:
+        g = done[done["setup"] == setup] if not done.empty else done
+        n = len(g)
+        row = {"setup": setup, "trades": n, "wins": 0, "losses": 0, "win_rate_pct": None, "net_pnl_per_lot": 0.0,
+               "avg_net_per_trade": None, "avg_net_r": None, "profit_factor": None}
+        row.update({f"net_if_slip_{x:.2f}": 0.0 for x in SLIPPAGE_STRESS})
+        if n:
+            pnl = g["pnl_net_per_lot"].astype(float)
+            gain, loss = pnl[pnl > 0].sum(), -pnl[pnl < 0].sum()
+            risk = (g["entry"] - g["sl"]) * g["lot"]
+            row.update(wins=int((pnl > 0).sum()), losses=int((pnl < 0).sum()), win_rate_pct=round(float((pnl > 0).mean()) * 100, 1),
+                       net_pnl_per_lot=round(float(pnl.sum())), avg_net_per_trade=round(float(pnl.mean())),
+                       avg_net_r=round(float((pnl / risk).mean()), 2),
+                       profit_factor=round(float(gain / loss), 2) if loss > 0 else None)
+            row.update({f"net_if_slip_{x:.2f}": round(float((pnl - (x - base_slip) * g["lot"] * 2).sum())) for x in SLIPPAGE_STRESS})
+        row["verdict"] = (f"too few trades (<{MIN_JUDGE_TRADES})" if n < MIN_JUDGE_TRADES
+                          else "positive after costs" if row["avg_net_per_trade"] > 0 else "NEGATIVE after costs")
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _finish(books, cover_rows, notes, params):
+    sigs = sorted((s for book, _ in books for s in book.signals), key=lambda s: (s["date"], s["time"]))
     df = pd.DataFrame(sigs).drop(columns=["checks"], errors="ignore")
     done = df[~df["status"].isin(oc._OPEN)] if not df.empty else df
     if not done.empty and "pnl_net_per_lot" in done:
@@ -322,13 +396,28 @@ def _finish(book, cover_rows, notes, params):
     return {"trades": df, "summary": summary, "by_index": _group(done, "index") if not done.empty else pd.DataFrame(),
             "by_exit": _group(done, "status") if not done.empty else pd.DataFrame(), "by_day": by_day,
             "by_direction": _group(done, "direction") if not done.empty else pd.DataFrame(),
+            "by_setup": _by_setup(done, params["setups"].split(", "), books[0][0].slippage_per_unit),
             "coverage": cov, "notes": notes, "params": params}
+
+
+def setup_lines(res):
+    """One plain line per setup."""
+    out = []
+    for r in res["by_setup"].to_dict("records"):
+        if not r["trades"]:
+            out.append(f"{r['setup']}: no completed trades")
+            continue
+        out.append(f"{r['setup']}: {r['trades']} trades · win rate {r['win_rate_pct']:.1f}% · net/lot {r['net_pnl_per_lot']:+,.0f} · "
+                   f"avg {r['avg_net_r']:+.2f}R · {r['verdict']}")
+    return out
 
 
 def summary_text(res):
     s = res["summary"]
     if not s.get("trades"):
         return f"No completed calls. {s.get('calls_issued', 0)} issued. " + " | ".join(res["notes"][:3])
+    if not res["params"]["combined"] and len(res["by_setup"]) > 1:      # separate books overlap: do not add them up
+        return "  \n".join(setup_lines(res))
     pf = s["profit_factor"]
     return (f"{s['trades']} trades · {s['wins']} wins · {s['losses']} losses · win rate {s['win_rate_pct']:.1f}% · "
             f"net P&L/lot {s['net_pnl_per_lot']:+,.0f} · profit factor {'inf' if pf == float('inf') else f'{pf:.2f}'} · "
@@ -336,7 +425,7 @@ def summary_text(res):
 
 
 def save_csvs(res, folder, prefix="backtest"):
-    """Writes <prefix>_trades.csv, <prefix>_summary.csv and <prefix>_coverage.csv; returns the three paths."""
+    """Writes <prefix>_trades.csv, _summary.csv, _setups.csv and _coverage.csv; returns the four paths."""
     os.makedirs(folder, exist_ok=True)
     paths = {}
     res["trades"].to_csv(p := os.path.join(folder, f"{prefix}_trades.csv"), index=False)
@@ -344,6 +433,8 @@ def save_csvs(res, folder, prefix="backtest"):
     rows = [("metric", "value")] + [(k, v) for k, v in res["summary"].items()] + [(f"param.{k}", v) for k, v in res["params"].items()]
     pd.DataFrame(rows[1:], columns=rows[0]).to_csv(p := os.path.join(folder, f"{prefix}_summary.csv"), index=False)
     paths["summary"] = p
+    res["by_setup"].to_csv(p := os.path.join(folder, f"{prefix}_setups.csv"), index=False)
+    paths["setups"] = p
     res["coverage"].to_csv(p := os.path.join(folder, f"{prefix}_coverage.csv"), index=False)
     paths["coverage"] = p
     return paths
@@ -358,13 +449,17 @@ def main():
     ap.add_argument("--expiry-rank", type=int, default=0)
     ap.add_argument("--confirm", choices=["next-bar", "immediate"], default="next-bar")
     ap.add_argument("--no-intrabar", action="store_true")
+    ap.add_argument("--setups", default="momentum,fib,scalp", help="comma list of momentum, fib, scalp")
+    ap.add_argument("--combined", action="store_true", help="one shared book, as the live scanner runs")
+    ap.add_argument("--slippage", type=float, default=None, help="rupees per option unit, each way")
     ap.add_argument("--out", default=".")
     a = ap.parse_args()
     from kiteconnect import KiteConnect
     kite = KiteConnect(api_key=os.environ["KITE_API_KEY"])
     kite.set_access_token(os.environ["KITE_ACCESS_TOKEN"])
     res = run_backtest(kite, tuple(a.indices.split(",")), a.days, a.max_dte, a.expiry_rank, a.confirm, not a.no_intrabar,
-                       progress=print)
+                       slippage_per_unit=a.slippage, progress=print, combined=a.combined,
+                       setups=[SETUP_ALIASES[s.strip().lower()] for s in a.setups.split(",")])
     print(summary_text(res))
     for n in res["notes"]:
         print("note:", n)
