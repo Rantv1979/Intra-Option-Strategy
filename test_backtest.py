@@ -80,7 +80,7 @@ if s["calls_issued"]:
     print(t[["date", "time", "index", "direction", "strike", "entry", "exit_price", "status", "pnl_net_per_lot"]].to_string())
 d = tempfile.mkdtemp()
 paths = bt.save_csvs(res, d)
-check("three CSVs written and readable", all(os.path.getsize(p) > 0 for p in paths.values()) and len(pd.read_csv(paths["summary"])) > 3)
+check("four CSVs written and readable", all(os.path.getsize(p) > 0 for p in paths.values()) and len(pd.read_csv(paths["summary"])) > 3)
 # constants are restored and the confirmation mode matters
 check("CALL_CONFIRM_S restored after the run", oc.CALL_CONFIRM_S == 60)
 res2 = bt.run_backtest(Kite(), indices=("NIFTY",), days=4, max_dte=7, now=NOW, confirm="immediate")
@@ -90,5 +90,39 @@ check("max_dte filter skips far days and says so", (res3["coverage"]["note"].str
 kg = Kite(); kg.gaps = True
 res4 = bt.run_backtest(kg, indices=("NIFTY",), days=4, max_dte=7, now=NOW)
 check("contracts with no history (listed later) do not crash the replay", len(res4["coverage"]) >= 3 and res4["summary"]["calls_issued"] >= 0)
+# ---- the three setups
+by = res["by_setup"].set_index("setup")
+check("all three setups are reported", list(by.index) == list(bt.SETUPS))
+check("per-setup trades add up to all trades", by["trades"].sum() == len(t))
+check("worse slippage never improves a setup", (by["net_if_slip_1.00"] <= by["net_if_slip_0.50"]).all()
+      and (by["net_if_slip_0.50"] <= by["net_pnl_per_lot"] + 1).all())
+check("small samples are not judged", by["verdict"].str.startswith("too few").all())
+only = bt.run_backtest(Kite(), indices=("NIFTY",), days=4, max_dte=7, now=NOW, setups=("Momentum",))
+check("momentum alone = momentum inside the three-setup run", len(only["trades"]) == by.at["Momentum", "trades"]
+      and (not len(only["trades"]) or abs(only["trades"]["pnl_net_per_lot"].sum() - t[t["setup"] == "Momentum"]["pnl_net_per_lot"].sum()) < 0.01))
+both = bt.run_backtest(Kite(), indices=("NIFTY",), days=4, max_dte=7, now=NOW, combined=True)
+ct = both["trades"]
+overlap = any(a["index"] == b["index"] and a["date"] == b["date"] and a["time"] < b["time"] < a["exit_time"]
+              for a in ct.to_dict("records") for b in ct.to_dict("records"))
+check("combined book never holds two calls on one index", not overlap)
+
+# Fib and scalp wiring: force their views so both paths are certainly exercised through entry, exit and tables
+real = oc.fib_reversal_view, oc.scalp_view, oc.fib_research, oc.scalp_research
+ok = lambda *a, **k: {"direction": "BULLISH", "passed": True, "checks": [], "ok": 1, "total": 1}
+oc.fib_reversal_view = lambda c, now, levels=None: {"reversal_time": f"{now:%H:%M}", "fib_max": None, "reason": "forced", "confluence": []}
+oc.scalp_view = lambda c, now, scale=1.0: {"candle_start": f"{now:%Y-%m-%d %H:%M}", "invalid": None, "reason": "forced"}
+oc.fib_research = oc.scalp_research = ok
+forced = bt.run_backtest(Kite(), indices=("NIFTY",), days=4, max_dte=7, now=NOW, setups=(oc.FIB_CALL_SETUP, oc.SCALP_SETUP))
+oc.fib_reversal_view, oc.scalp_view, oc.fib_research, oc.scalp_research = real
+f = forced["trades"]
+check("Fib and scalp calls are issued and closed", set(f["setup"]) == {oc.FIB_CALL_SETUP, oc.SCALP_SETUP}
+      and not f["status"].isin(oc._OPEN).any())
+sc = f[f["setup"] == oc.SCALP_SETUP]
+check("scalps use the 15% stop", ((sc["sl"] / sc["entry"] - (1 - oc.SCALP_SL_PCT)).abs() < 0.001).all())
+held = [(dt.datetime.fromisoformat(f"{r.date} {r.exit_time}") - dt.datetime.fromisoformat(f"{r.date} {r.time}")).total_seconds()
+        for r in sc.itertuples()]
+check("scalps never held beyond the time stop", max(held) <= oc.SCALP_MAX_HOLD_S)
+check("scalp daily cap respected", sc.groupby(["date", "index"]).size().max() <= oc.SCALP_MAX_PER_INDEX_DAY)
+
 print(f"\n{passed}/{passed + failed} checks passed")
 raise SystemExit(1 if failed else 0)
