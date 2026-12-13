@@ -64,3 +64,17 @@ Never put keys in a code file. On Streamlit Community Cloud use the app's Secret
   `GITHUB_TOKEN`, `GITHUB_REPO` (private repo) and optionally `JOURNAL_BRANCH` (default `trade-journal`).
 - Light theme (`.streamlit/config.toml` + pastel CSS). `openpyxl` is required for the workbook import.
 - Tests: `python3 test_calls.py .`, `test_scan.py`, `test_market_context.py`, `test_journal_sync.py`, `smoke_context_panel.py` (run from this folder).
+
+## 5-minute scalp (Dec 2026)
+Third option setup, tagged `5m Scalp` on the paper book (filter it in Trade History). Index trend on 5-minute candles (EMA9 above EMA21, EMA21 rising),
+a shallow pullback to EMA9 that holds EMA21, then a strong candle back through EMA9 and the previous candle's extreme. Mirror for puts.
+- Fast and small: premium stop 15%, T1 1R (stop moves to cost), T2 1.5R, closed after 25 minutes whatever the P&L. A 15-minute momentum flip or OI flip does not close it.
+- Own window 9:35-14:30, own cap (3 per index per day), own loss pause (2 in a row), 5-minute cooldown; one open call per index is shared with the other setups.
+- Stricter data gate: bid-ask spread at most 1.0%, at least 0.12% room to the next level, the call is issued within 2 minutes of the trigger candle closing.
+- NOT backtested: `backtest.py` replays the momentum setup only. Judge the scalp on forward paper trades (100+), after charges: its small R makes costs a big share.
+- Tests: `python3 test_scalp.py .`
+
+## Backtest: Momentum, Fib 0.50 and 5m Scalp
+`python3 backtest.py --days 10` (needs `KITE_API_KEY` and `KITE_ACCESS_TOKEN`), or use the backtest panel in the app.
+Each setup is replayed in its own book; `--combined` shares one book as the live scanner does. `--slippage 0.5` changes the assumed fill cost.
+Under 30 closed trades a setup is marked "too few trades". The scalp is judged on 5-minute bars, so live results will differ.
