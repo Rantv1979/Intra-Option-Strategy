@@ -1144,12 +1144,14 @@ def _check_quality(add, chain, atm, ot):
     add("Market data quality", quality_ok, quality_detail, hard=True)
 
 
-def _check_tradability(add, view, chain, spot, atm, ot, bull):
+def _check_tradability(add, view, chain, spot, atm, ot, bull, max_spread=None, min_room=None):
     """Hard checks shared by every setup: can the option be bought at a fair price, and is there room for the move."""
+    max_spread = MAX_SPREAD_PCT if max_spread is None else max_spread
+    min_room = MIN_ROOM_PCT if min_room is None else min_room
     row = _opt_row(chain, ot, atm)
     spread = None if row is None else row.get("spread_pct")
-    add("Tight bid-ask spread", _num(spread) and spread <= MAX_SPREAD_PCT,
-        f"ATM {ot} spread {spread:.2f}% (limit {MAX_SPREAD_PCT:.1f}%)" if _num(spread) else "no bid/ask depth from Kite")
+    add("Tight bid-ask spread", _num(spread) and spread <= max_spread,
+        f"ATM {ot} spread {spread:.2f}% (limit {max_spread:.1f}%)" if _num(spread) else "no bid/ask depth from Kite")
     ltp = None if row is None else row.get("ltp")
     add("Liquid premium", _is_positive_number(ltp) and float(ltp) >= MIN_PREMIUM,
         f"ATM {ot} premium Rs {float(ltp):,.1f} (needs at least Rs {MIN_PREMIUM:.0f})" if _is_positive_number(ltp) else "no ATM premium")
@@ -1161,7 +1163,7 @@ def _check_tradability(add, view, chain, spot, atm, ot, bull):
     else:
         room = ((ref - spot) if bull else (spot - ref)) / spot * 100
         what = " + ".join(zone["sources"]) if zone else "OI wall"
-        add("Room to run", room >= MIN_ROOM_PCT, f"{room:.2f}% to {ref:,.0f} ({what}) (needs {MIN_ROOM_PCT:.2f}%)")
+        add("Room to run", room >= min_room, f"{room:.2f}% to {ref:,.0f} ({what}) (needs {min_room:.2f}%)")
 
 
 def _peer_check(peer, d):
@@ -1348,6 +1350,8 @@ class SignalBook:
         self.signals = []
         self.on_save = None          # optional callback(book) after every save (the app mirrors the history to GitHub with it)
         self.last_fib = {}           # index -> latest fib_research() result
+        self.last_scalp = {}         # index -> latest scalp_research() result
+        self._last_scalp_ts = {}     # index -> ts of the last scalp call (the scalp cooldown is separate from the 15-minute call cooldown)
         self._pending = {}           # index -> (direction, first_seen_ts)
         self._last_call_ts = {}      # index -> ts
         self.last_research = {}      # index -> latest research() result (for the screen)
@@ -1367,7 +1371,8 @@ class SignalBook:
                 ts = dt.datetime.fromisoformat(f"{s['date']} {s['time']}").replace(tzinfo=IST).timestamp()
             except Exception:
                 continue
-            self._last_call_ts[s["index"]] = max(self._last_call_ts.get(s["index"], 0.0), ts)
+            book_ts = self._last_scalp_ts if s.get("setup") == SCALP_SETUP else self._last_call_ts
+            book_ts[s["index"]] = max(book_ts.get(s["index"], 0.0), ts)
 
     # ---- persistence
     def _save(self):
@@ -1523,21 +1528,24 @@ class SignalBook:
                 return r.iloc[0]
         return None
 
-    def _open_call(self, index, expiry, direction, setup, row, view, spot, now, ts, roc, why, res, fut, vix, invalid=None, extra=None):
+    def _open_call(self, index, expiry, direction, setup, row, view, spot, now, ts, roc, why, res, fut, vix, invalid=None, extra=None,
+                   sl_pct=None, t1_r=None, t2_r=None):
         """Build the call record (entry / stop / targets / exit levels), store it and return it."""
         opt_type = "CE" if direction == "BULLISH" else "PE"
         entry = round(float(row["ltp"]), 2)
-        r_amt = entry * SL_PCT
+        sl_pct = SL_PCT if sl_pct is None else sl_pct
+        t1_r, t2_r = T1_R if t1_r is None else t1_r, T2_R if t2_r is None else t2_r
+        r_amt = entry * sl_pct
         total, ok = res["total"], res["ok"]
         sig = {
-            "id": f"{index}-{now:%Y%m%d-%H%M%S}" + ("" if setup == "Momentum" else "-F"),
+            "id": f"{index}-{now:%Y%m%d-%H%M%S}" + {"Momentum": "", SCALP_SETUP: "-S"}.get(setup, "-F"),
             "date": str(now.date()), "time": f"{now:%H:%M:%S}",
             "index": index, "expiry": str(expiry), "direction": direction, "type": opt_type, "setup": setup,
             "grade": "A" if ok >= total - 1 else "B",          # A = at most one check failed; compare A and B on the paper book
             "checks_ok": ok, "checks_total": total,
             "strike": float(row["strike"]), "symbol": row["symbol"], "zone": row["moneyness"], "lot": int(row["lot"] or 0),
             "entry": entry, "sl": round(entry - r_amt, 2),
-            "t1": round(entry + T1_R * r_amt, 2), "t2": round(entry + T2_R * r_amt, 2),
+            "t1": round(entry + t1_r * r_amt, 2), "t2": round(entry + t2_r * r_amt, 2),
             "spot_entry": round(float(spot), 2),
             "spot_invalid": round(invalid if invalid is not None else _index_invalidation(
                 direction, spot, view.get("support_level") or view.get("support"),
@@ -1632,6 +1640,52 @@ class SignalBook:
         return self._open_call(index, expiry, direction, FIB_CALL_SETUP, row, view, spot, now, ts, None, why, res, fut, vix,
                                invalid=invalid, extra={"fib_key": key, "fib_50": round(float(fib.get("fib_50") or 0), 2)})
 
+    def _scalp_blocked(self, index, expiry, now):
+        """Scalp risk controls (own daily cap and own loss pause: scalps do not use up the momentum / Fib calls). Reason string or None."""
+        if expiry == now.date() and now.time().replace(tzinfo=None) > EXPIRY_DAY_LAST_CALL:
+            return f"expiry day: no new calls after {EXPIRY_DAY_LAST_CALL:%H:%M}"
+        today = [s for s in self.signals if s["date"] == str(now.date()) and s["index"] == index and s.get("setup") == SCALP_SETUP]
+        if len(today) >= SCALP_MAX_PER_INDEX_DAY:
+            return f"scalp cap of {SCALP_MAX_PER_INDEX_DAY} per index per day reached"
+        last = [s for s in today if s["status"] not in _OPEN][-SCALP_PAUSE_AFTER_LOSSES:]
+        if len(last) == SCALP_PAUSE_AFTER_LOSSES and all((s.get("pnl_per_lot") or 0) < 0 for s in last):
+            return f"scalps paused after {SCALP_PAUSE_AFTER_LOSSES} losing scalps in a row"
+        return None
+
+    def maybe_issue_scalp(self, index, expiry, sc, view, chain, spot, atm, step, now, mom=None, fut=None, vix=None):
+        """Third setup: the 5-minute pullback scalp (see scalp_view / scalp_research). Fast and small: premium stop SCALP_SL_PCT,
+        targets SCALP_T1_R / SCALP_T2_R, time stop SCALP_MAX_HOLD_S. Shares the one-open-call rule with the other setups, but has its
+        own window, cap, loss pause and cooldown. Tagged setup="5m Scalp" so the paper book compares it with Momentum and Fib."""
+        ts = now.timestamp()
+        res = scalp_research(sc, view, chain, spot, atm, mom, fut)
+        self.last_scalp[index] = dict(res, time=f"{now:%H:%M:%S}")
+        if not res["passed"] or not in_scalp_window(now) or self.open_calls(index) or self._scalp_blocked(index, expiry, now):
+            return None
+        key = f"{index}-{now.date()}-{sc.get('candle_start')}"
+        if any(x.get("scalp_key") == key for x in self.signals):
+            return None                                   # this trigger candle was already traded
+        if ts - self._last_scalp_ts.get(index, 0) < SCALP_COOLDOWN_S:
+            return None
+        direction = res["direction"]
+        opt_type = "CE" if direction == "BULLISH" else "PE"
+        row = self._pick_row(chain, opt_type, atm, step, self.used_strikes(now.date(), index, expiry))
+        if row is None:
+            return None
+        lvl = sc.get("invalid")
+        invalid = _index_invalidation(direction, spot, lvl if direction == "BULLISH" else None, lvl if direction == "BEARISH" else None)
+        why = (f"5m scalp: {sc.get('reason')}; {res['ok']}/{res['total']} checks passed; "
+               f"SL {SCALP_SL_PCT * 100:.0f}% / T1 {SCALP_T1_R:g}R / T2 {SCALP_T2_R:g}R / time stop {SCALP_MAX_HOLD_S // 60} min")
+        prev = self._last_call_ts.get(index)
+        sig = self._open_call(index, expiry, direction, SCALP_SETUP, row, view, spot, now, ts, None, why, res, fut, vix, invalid=invalid,
+                              extra={"scalp_key": key, "entry_ts": ts, "max_hold_s": SCALP_MAX_HOLD_S},
+                              sl_pct=SCALP_SL_PCT, t1_r=SCALP_T1_R, t2_r=SCALP_T2_R)
+        self._last_scalp_ts[index] = ts
+        if prev is None:                                  # _open_call stamped the shared 15-minute cooldown: a scalp must not use it up
+            self._last_call_ts.pop(index, None)
+        else:
+            self._last_call_ts[index] = prev
+        return sig
+
     # ---- tracking open calls
     def _close(self, sig, status, price, now):
         sig["status"] = status
@@ -1663,9 +1717,10 @@ class SignalBook:
                 sig["last_ltp"] = ltp
                 sig["high"] = max(sig["high"], ltp)
             bear = sig["direction"] == "BEARISH"
-            opposite = view["direction"] in ("BULLISH", "BEARISH") and view["direction"] != sig["direction"] \
+            scalp = sig.get("setup") == SCALP_SETUP        # a 5-minute scalp is not closed by the slower 15-minute / OI flips: it has a time stop
+            opposite = (not scalp) and view["direction"] in ("BULLISH", "BEARISH") and view["direction"] != sig["direction"] \
                 and view["strength"] in CALL_MIN_STRENGTH
-            mom_flip = bool(mom) and mom.get("direction") in ("BULLISH", "BEARISH") and mom["direction"] != sig["direction"]
+            mom_flip = (not scalp) and bool(mom) and mom.get("direction") in ("BULLISH", "BEARISH") and mom["direction"] != sig["direction"]
             before = (sig["status"], sig["sl_now"])
             if sig["date"] != str(now.date()):
                 self._close(sig, "EOD (not tracked)", sig["last_ltp"], now)
@@ -1675,6 +1730,8 @@ class SignalBook:
                 self._close(sig, "TARGET 2", ltp, now)
             elif (spot >= sig["spot_invalid"]) if bear else (spot <= sig["spot_invalid"]):
                 self._close(sig, "INDEX SL", ltp or sig["last_ltp"], now)
+            elif scalp and sig.get("max_hold_s") and now.timestamp() - float(sig.get("entry_ts") or now.timestamp()) >= sig["max_hold_s"]:
+                self._close(sig, "SCALP TIME EXIT", ltp or sig["last_ltp"], now)
             elif mom_flip:
                 self._close(sig, "MOMENTUM REVERSAL", ltp or sig["last_ltp"], now)
             elif opposite:
@@ -1981,6 +2038,164 @@ def fib_call_plan(fib, chain, atm):
     return plan
 
 
+# ----------------------------------------------------------------------------------------------- 5-minute pullback scalp (added in 2.6)
+# Idea: in a 5-minute trend (EMA9 above EMA21 and EMA21 rising) a shallow pullback to EMA9 that does not break EMA21, followed by a
+# strong candle back through EMA9 and the previous candle's extreme, is the continuation trigger (mirror for the bearish side).
+# It is quick: small premium stop, targets of 1R / 1.5R, and a time stop. Starting values are assumptions: tune them from paper results.
+SCALP_SETUP = "5m Scalp"
+SCALP_START, SCALP_END = dt.time(9, 35), dt.time(14, 30)   # new scalps only inside this window (IST): not the opening noise, not late theta
+SCALP_MIN_BARS = MOM_SLOW + 6          # closed 5-minute candles needed (EMA warm-up)
+SCALP_PULLBACK_BARS = 3                # the pullback must have touched EMA9 within this many candles before the trigger candle
+SCALP_TOUCH_TOL_PCT = 0.02             # "touched EMA9" = within this % of it
+SCALP_MIN_TREND_PCT = 0.03             # EMA9 must be this % beyond EMA21 (x index scale)
+SCALP_MAX_EXT_PCT = 0.15               # trigger close at most this % from EMA9: do not enter a stretched candle (x index scale)
+SCALP_MIN_BODY = 0.5                   # trigger candle body at least this share of its range
+SCALP_MIN_ATR_PCT = 0.05               # average 5-minute range of the last 12 candles must be at least this % (x index scale): a dead market cannot pay costs
+SCALP_FRESH_S = 120                    # the call is issued within this many seconds of the trigger candle closing
+SCALP_SL_PCT = 0.15                    # premium stop = entry x (1 - 15%)
+SCALP_T1_R, SCALP_T2_R = 1.0, 1.5      # targets in R (R = entry x SCALP_SL_PCT); after T1 the stop moves to cost
+SCALP_MAX_HOLD_S = 1500                # close after 25 minutes whatever the P&L
+SCALP_COOLDOWN_S = 300                 # gap between two scalps on one index
+SCALP_MAX_PER_INDEX_DAY = 3
+SCALP_PAUSE_AFTER_LOSSES = 2
+SCALP_MAX_SPREAD_PCT = 1.0             # tighter than the 1.5% of the other setups: a scalp's small R cannot afford a wide spread
+SCALP_MIN_ROOM_PCT = 0.12              # distance to the next level / OI wall (smaller than the 0.25% of a momentum call)
+
+
+def in_scalp_window(now):
+    t = now.time().replace(tzinfo=None)
+    return now.weekday() < 5 and SCALP_START <= t <= SCALP_END
+
+
+def scalp_view(candles, now, scale=1.0):
+    """5-minute pullback-scalp status for ONE index from its candles (kite.historical_data rows). Uses CLOSED candles only (no repaint).
+    status: NO DATA | STALE | WAITING | NO TREND | TOO QUIET | NO PULLBACK | TOO DEEP | PULLBACK | STRETCHED | TRIGGER.
+    Only TRIGGER carries a 'signal' (BULLISH / BEARISH) and an 'option_type'; it also carries candle_start, age_s (seconds since the
+    trigger candle closed) and 'invalid' (the pullback's extreme: the index level that cancels the idea)."""
+    out = {"status": "NO DATA", "signal": None, "option_type": None, "reason": None, "bars": 0, "candle_start": None,
+           "candle_time": None, "age_s": None, "invalid": None, "trend": None}
+    try:
+        scale = float(scale)
+    except (TypeError, ValueError):
+        scale = 1.0
+    if not scale > 0:
+        scale = 1.0
+    rows = _closed_candles(candles, now)
+    out["bars"] = len(rows)
+    if len(rows) < SCALP_MIN_BARS:
+        out["reason"] = f"only {len(rows)} closed five-minute candles (need {SCALP_MIN_BARS})" if rows else "no candles"
+        return out
+    i = len(rows) - 1
+    start = _naive_ts(rows[i]["date"])
+    close_ts = start + pd.Timedelta(minutes=5)
+    out.update(candle_start=f"{start:%Y-%m-%d %H:%M}", candle_time=f"{start:%H:%M}", age_s=(_naive_ts(now) - close_ts).total_seconds())
+    if (_naive_ts(now) - start).total_seconds() > MOM_STALE_MIN * 60 or start.date() != _naive_ts(now).date():
+        out.update(status="STALE", reason=f"last closed candle is {start:%d %b %H:%M} (market closed or feed delayed)")
+        return out
+    o, h, l, c = (float(rows[i][k]) for k in ("open", "high", "low", "close"))
+    closes = [float(r["close"]) for r in rows]
+    fast, slow = _ema(closes, MOM_FAST), _ema(closes, MOM_SLOW)
+    out.update(last=c, ema_fast=fast[i], ema_slow=slow[i])
+    if sum(1 for r in rows if _naive_ts(r["date"]).date() == start.date()) < 4:
+        out.update(status="WAITING", reason="fewer than 4 candles today")
+        return out
+    spans = [(float(r["high"]) - float(r["low"])) / float(r["close"]) * 100 for r in rows[-12:] if float(r["close"]) > 0]
+    atr = sum(spans) / len(spans) if spans else 0.0
+    out["atr_pct"] = atr
+    trend = (fast[i] - slow[i]) / c * 100
+    min_trend = SCALP_MIN_TREND_PCT * scale
+    up = trend >= min_trend and slow[i] > slow[i - 3]
+    dn = trend <= -min_trend and slow[i] < slow[i - 3]
+    if not (up or dn):
+        out.update(status="NO TREND", reason=f"EMA9 vs EMA21 {trend:+.3f}% (needs {min_trend:.3f}% one way with EMA21 sloping the same way)")
+        return out
+    if atr < SCALP_MIN_ATR_PCT * scale:
+        out.update(status="TOO QUIET", reason=f"average 5-min range {atr:.3f}% (needs {SCALP_MIN_ATR_PCT * scale:.3f}%)")
+        return out
+    bull = up
+    out["trend"] = "UP" if bull else "DOWN"
+    pb = range(i - SCALP_PULLBACK_BARS, i)
+    tol = SCALP_TOUCH_TOL_PCT / 100
+    touched = any((float(rows[j]["low"]) <= fast[j] * (1 + tol)) if bull else (float(rows[j]["high"]) >= fast[j] * (1 - tol)) for j in pb)
+    if not touched:
+        out.update(status="NO PULLBACK", reason=f"no pullback to EMA9 in the last {SCALP_PULLBACK_BARS} candles")
+        return out
+    held = all((float(rows[j]["low"]) > slow[j]) if bull else (float(rows[j]["high"]) < slow[j]) for j in pb)
+    if not held:
+        out.update(status="TOO DEEP", reason="the pullback broke EMA21: the trend is not intact")
+        return out
+    rng, body = h - l, abs(c - o)
+    prev = rows[i - 1]
+    through = (c > fast[i] and c > float(prev["high"])) if bull else (c < fast[i] and c < float(prev["low"]))
+    strong = rng > 0 and body / rng >= SCALP_MIN_BODY and ((c > o) if bull else (c < o))
+    if not (through and strong):
+        out.update(status="PULLBACK", reason=f"{'up' if bull else 'down'}trend pullback seen; waiting for a strong candle back through EMA9 and the previous "
+                                             f"candle's {'high' if bull else 'low'}")
+        return out
+    ext = abs(c / fast[i] - 1) * 100
+    if ext > SCALP_MAX_EXT_PCT * scale:
+        out.update(status="STRETCHED", reason=f"trigger candle closed {ext:.2f}% from EMA9 (limit {SCALP_MAX_EXT_PCT * scale:.2f}%): too late to enter")
+        return out
+    ext_px = min(float(rows[j]["low"]) for j in range(i - SCALP_PULLBACK_BARS, i + 1)) if bull else \
+        max(float(rows[j]["high"]) for j in range(i - SCALP_PULLBACK_BARS, i + 1))
+    out.update(status="TRIGGER", signal="BULLISH" if bull else "BEARISH", option_type="CE" if bull else "PE", invalid=ext_px,
+               reason=f"{out['trend']} trend, pullback held EMA21, candle {start:%H:%M} closed {'above' if bull else 'below'} EMA9 "
+                      f"({fast[i]:,.1f}) and the previous candle's {'high' if bull else 'low'}")
+    return out
+
+
+def scalp_research(sc, view, chain, spot, atm, mom=None, fut=None):
+    """Checklist for a 5-minute scalp (same shape as research() / fib_research()). HARD: a fresh TRIGGER, clean data, 15-minute momentum
+    and the OI view not against it, tight spread, liquid premium, room to the next level. SOFT (at least 2 of 3-4, or 1 when only 2
+    exist): OI build-up agrees, futures agree, the ATM premium is rising, PCR agrees."""
+    sc, mom, view = sc or {}, mom or {}, view or {}
+    checks = []
+
+    def add(label, ok, detail, hard=True):
+        checks.append({"label": label, "ok": bool(ok), "detail": detail, "hard": hard})
+
+    sig = sc.get("signal")
+    age = sc.get("age_s")
+    live = sc.get("status") == "TRIGGER" and sig in ("BULLISH", "BEARISH") and sc.get("option_type") in ("CE", "PE")
+    fresh = live and _num(age) and age <= SCALP_FRESH_S
+    add("5-min scalp trigger", fresh,
+        (f"{sc.get('reason')} ({age:.0f} s ago)" if live and _num(age) else sc.get("reason") or f"status {sc.get('status', 'NO DATA')}")
+        + ("" if not live or fresh else f": too old (limit {SCALP_FRESH_S} s)"))
+    if not fresh:
+        return {"direction": "NONE", "passed": False, "checks": checks, "ok": 0, "total": 1, "waiting": checks[0]["detail"],
+                "soft_ok": 0, "soft_total": 0, "soft_need": 0}
+    bull = sig == "BULLISH"
+    ot = sc["option_type"]
+    _check_quality(add, chain, atm, ot)
+    md = mom.get("direction", "NONE")
+    add("15-min momentum not against", md in ("NONE", sig), f"15-min momentum {md}")
+    opp = view.get("direction") in ("BULLISH", "BEARISH") and view.get("direction") != sig and view.get("strength") in CALL_MIN_STRENGTH
+    add("OI view not against", not opp, f"OI view {view.get('direction')} / {view.get('strength')}")
+    _check_tradability(add, view, chain, spot, atm, ot, bull, max_spread=SCALP_MAX_SPREAD_PCT, min_room=SCALP_MIN_ROOM_PCT)
+    add("OI build-up agrees", view.get("direction") == sig, f"OI view {view.get('direction')} / {view.get('strength')}", hard=False)
+    if fut is not None:
+        fok = fut.get("status") == "VALID"
+        add("Futures build-up agrees", fok and fut.get("direction") == sig,
+            f"futures {fut.get('label')}" if fok else (fut.get("reason") or "no futures data"), hard=False)
+    row = _opt_row(chain, ot, atm)
+    prem = None if row is None else row.get("i_price_chg_pct")
+    if not _num(prem) and row is not None:
+        prem = row.get("price_chg_pct")
+    add("Option premium rising", _num(prem) and prem > 0, f"ATM {ot} {prem:+.1f}%" if _num(prem) else "no premium data", hard=False)
+    p = view.get("pcr")
+    add("PCR agrees", _num(p) and (p >= 1.0 if bull else p <= 1.0), "no PCR" if not _num(p) else f"PCR {p:.2f}", hard=False)
+    hard_ok = all(c["ok"] for c in checks if c["hard"])
+    soft = [c for c in checks if not c["hard"]]
+    soft_ok = sum(1 for c in soft if c["ok"])
+    need = 2 if len(soft) >= 3 else 1
+    passed = hard_ok and soft_ok >= need
+    failed_hard = [c for c in checks if c["hard"] and not c["ok"]]
+    waiting = (f"{failed_hard[0]['label']}: {failed_hard[0]['detail']}" if failed_hard
+               else "" if passed else f"only {soft_ok} of {len(soft)} supporting checks (need {need})")
+    return {"direction": sig, "passed": passed, "checks": checks, "ok": sum(1 for c in checks if c["ok"]), "total": len(checks),
+            "waiting": waiting, "soft_ok": soft_ok, "soft_total": len(soft), "soft_need": need}
+
+
 # ----------------------------------------------------------------------------------------------- Delta / Gamma rising alert (added in 2.2)
 # A strike whose |delta| AND gamma are both climbing is one the market is moving into: the option is becoming more responsive
 # (for an OTM strike that is spot approaching it; an ITM strike has rising delta but falling gamma, so it never alerts).
@@ -2076,7 +2291,7 @@ class GreekAlertTracker:
 
 
 # ----------------------------------------------------------------------------------------------- module contract
-MODULE_VERSION = "2.5.0"
+MODULE_VERSION = "2.6.0"
 PAPER_ONLY = True
 ORDER_EXECUTION_ENABLED = False
 
@@ -2086,5 +2301,5 @@ def module_health():
             "order_execution_enabled": ORDER_EXECUTION_ENABLED,
             "analytics": ["full_expiry_pcr", "max_pain", "oi_concentration", "data_quality",
                           "model_iv_greeks", "paper_performance",
-                          "fib50_reversal", "greek_alerts", "one_lot_plan", "intraday_levels",
+                          "fib50_reversal", "scalp_5m", "greek_alerts", "one_lot_plan", "intraday_levels",
                           "futures_buildup", "intraday_oi_history", "india_vix", "quote_extras"]}
