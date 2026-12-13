@@ -5409,6 +5409,10 @@ def _oc_run_calls(kite_mgr, state, book, now_ist):
         if fv:
             book.maybe_issue_fib(index, res["expiry"], fv, res["view"], res["chain"], res["spot"], res["atm"], step, now_ist, mom,
                                  fut=res.get("fut"), vix=state.get("vix"))
+        sv_ = (state.get("scalp") or {}).get(index)
+        if sv_:
+            book.maybe_issue_scalp(index, res["expiry"], sv_, res["view"], res["chain"], res["spot"], res["atm"], step, now_ist, mom,
+                                   fut=res.get("fut"), vix=state.get("vix"))
 
 
 # ----------------------------------------------------------------------------------------------- Greek alerts, Fibonacci 0.50, notifications
@@ -5507,6 +5511,19 @@ def _oc_fib_refresh(kite, state, now_ist, force=False):
                 levels[f"Pivot {k_}"] = piv[k_]
         view = oc.fib_reversal_view(candles, now_ist, levels or None)
         fib[index] = view
+        try:                                                  # 5-minute pullback scalp: same candles, no extra Kite call
+            sc_view = oc.scalp_view(candles, now_ist, oc.MOM_SCALE.get(index, 1.0))
+        except Exception as e:
+            sc_view = {"status": "NO DATA", "reason": f"{type(e).__name__}: {str(e)[:80]}"}
+        state.setdefault("scalp", {})[index] = sc_view
+        if sc_view.get("status") == "TRIGGER" and oc.in_scalp_window(now_ist):
+            skey = (index, sc_view.get("candle_start"))
+            sseen = state.setdefault("scalp_seen", set())
+            if skey not in sseen:
+                sseen.add(skey)
+                state.setdefault("notify", []).append(
+                    ("⚡", f"{index} 5m scalp {'▲' if sc_view['signal'] == 'BULLISH' else '▼'} {sc_view['signal']}: consider {sc_view['option_type']} side, "
+                           f"SL {oc.SCALP_SL_PCT * 100:.0f}%, exit within {oc.SCALP_MAX_HOLD_S // 60} min"))
         if view["status"] == "REVERSAL":
             key = (str(now_ist.date()), index, view["reversal_time"])
             if key not in seen:
@@ -5821,8 +5838,11 @@ def _render_index_overview(book, state, now_ist):
         r, err = state.get("scan", {}).get(index), state.get("scan_err", {}).get(index)
         res, opened = book.last_research.get(index), book.open_calls(index)
         fv = (state.get("fib") or {}).get(index) or {}
+        sv_ = (state.get("scalp") or {}).get(index) or {}
+        sc_txt = (f"{sv_['status']} {'▲' if sv_.get('signal') == 'BULLISH' else '▼'}", "up" if sv_.get("signal") == "BULLISH" else "dn") \
+            if sv_.get("status") == "TRIGGER" else sv_.get("status", "-")
         if r is None:
-            row = [index, "-", "-", "-", "-", "-", "-", "-", fv.get("status", "-"),
+            row = [index, "-", "-", "-", "-", "-", "-", "-", fv.get("status", "-"), sc_txt,
                    (err, "dn") if err else ("waiting for the first scan", "mute")]
             keyed.append((3, 0, row))
             continue
@@ -5842,6 +5862,8 @@ def _render_index_overview(book, state, now_ist):
             status, rank = ("READY: call is issued once the checks have held %d s" % oc.CALL_CONFIRM_S, "up"), 1
         elif fv.get("status") == "REVERSAL" and book.last_fib.get(index, {}).get("passed"):
             status, rank = ("Fib reversal READY", "up"), 1
+        elif sv_.get("status") == "TRIGGER" and book.last_scalp.get(index, {}).get("passed"):
+            status, rank = ("5m scalp READY", "up"), 1
         else:
             why = (res or {}).get("waiting") or _mom_text(mom)
             status, rank = ((why[:120] + ("…" if len(why) > 120 else "")), "mute"), 3
@@ -5852,12 +5874,12 @@ def _render_index_overview(book, state, now_ist):
                f"{v['direction'].split(' ')[0].title()} · {v['strength']}",
                (fut.get("label") or "-") if fut.get("status") == "VALID" else "-",
                f"{res['ok']}/{res['total']}" if have_checks else "-",
-               fv.get("status", "-"), status]
+               fv.get("status", "-"), sc_txt, status]
         keyed.append((rank, -(res["ok"] / res["total"]) if have_checks else 0, row))
     keyed.sort(key=lambda t: (t[0], t[1]))
     rows = [k[2] for k in keyed]
     scanned = sum(1 for i in oc.CALL_INDICES if i in state.get("scan", {}))
-    body = term_table(["Index", ">Spot", ">Day", ">15-min", "Momentum", "OI view", "Futures", ">Checks", "Fib 0.50", "Status / what blocks a call"],
+    body = term_table(["Index", ">Spot", ">Day", ">15-min", "Momentum", "OI view", "Futures", ">Checks", "Fib 0.50", "5m Scalp", "Status / what blocks a call"],
                       rows, empty="No scan yet.", wrap=True)
     st.markdown(term_panel("All indices · scanned automatically", body,
                            f"{scanned} of {len(oc.CALL_INDICES)} scanned · {now_ist:%H:%M:%S} IST"), unsafe_allow_html=True)
@@ -5988,7 +6010,7 @@ def _render_call_history(book, now_ist):
         month = scope
     idx_f = f1.selectbox("Index", ["All", *oc.CALL_INDICES], key="oc_hist_index")
     type_f = f2.selectbox("Type", ["All", "CE", "PE"], key="oc_hist_type")
-    setup_f = f3.selectbox("Setup", ["All", "Momentum", oc.FIB_CALL_SETUP], key="oc_hist_setup")
+    setup_f = f3.selectbox("Setup", ["All", "Momentum", oc.FIB_CALL_SETUP, oc.SCALP_SETUP], key="oc_hist_setup")
     grade_f = f4.selectbox("Grade", ["All", "A", "B"], key="oc_hist_grade", help="A = at most one check failed when the call was issued.")
     hist = book.history(day, None if idx_f == "All" else idx_f, None if type_f == "All" else type_f, month,
                         None if setup_f == "All" else setup_f)
@@ -6389,7 +6411,8 @@ def _bt_worker(kite, box, params):
     """Runs the replay in a background thread so the 30 s auto-refresh cannot interrupt it. Touches only `box` (a plain dict)."""
     try:
         box["result"] = bt.run_backtest(kite, tuple(params.get("indices") or oc.CALL_INDICES), params["days"], params["max_dte"], 0, params["confirm"],
-                                        True, progress=lambda t: box.__setitem__("progress", t), stop=lambda: box.get("cancel", False))
+                                        True, progress=lambda t: box.__setitem__("progress", t), stop=lambda: box.get("cancel", False),
+                                        setups=params.get("setups") or bt.SETUPS, combined=params.get("combined", False))
         box["status"] = "done"
     except Exception as e:
         box["status"], box["error"] = "error", f"{type(e).__name__}: {str(e)[:200]}"
@@ -6399,7 +6422,7 @@ def _render_backtest_panel(state, kite):
     """Replay of the live strategy on Kite history: trades, wins, losses and CSV downloads. Paper only."""
     import threading
     box = state.setdefault("bt", {"status": "idle"})
-    st.caption("Replays the live rules (momentum + option chain checks, 25% stop, T1/T2, reversals, 3:00 PM exit, costs) on Kite's "
+    st.caption("Replays the live rules of all three setups (Momentum, Fib 0.50 reversal, 5m Scalp: their own stops, targets, exits and costs) on Kite's "
                "5-minute history. Kite lists only live contracts, so past days use the nearest still-listed expiry and the sample "
                "is short: read it as indicative, not proof. No orders are placed.")
     c1, c2, c3 = st.columns(3)
@@ -6409,6 +6432,10 @@ def _render_backtest_panel(state, kite):
                        help="next-bar waits one more 5-minute bar after the checks pass (closest to the live 60 s rule).")
     bt_idx = st.multiselect("Indices to replay", list(oc.CALL_INDICES), default=[i for i in ("NIFTY", "SENSEX") if i in oc.CALL_INDICES],
                             key="bt_indices", help="Each index needs its own option history from Kite, so every extra index adds minutes.")
+    s1, s2 = st.columns(2)
+    bt_setups = s1.multiselect("Setups to replay", list(bt.SETUPS), default=list(bt.SETUPS), key="bt_setups")
+    bt_mode = s2.radio("Book", ["Separate per setup", "Combined (as live)"], horizontal=True, key="bt_mode",
+                       help="Separate measures each setup on its own. Combined allows one open call per index across setups, like the live scanner.")
     running = box.get("status") == "running"
     if st.button("Cancel" if running else "▶ Run backtest", key="bt_run", type="primary"):
         if running:
@@ -6416,7 +6443,8 @@ def _render_backtest_panel(state, kite):
         else:
             box.clear()
             box.update(status="running", progress="starting", started=time.time())
-            threading.Thread(target=_bt_worker, args=(kite, box, {"days": int(days), "max_dte": int(max_dte), "confirm": confirm, "indices": bt_idx or list(oc.CALL_INDICES)}),
+            threading.Thread(target=_bt_worker, args=(kite, box, {"days": int(days), "max_dte": int(max_dte), "confirm": confirm, "indices": bt_idx or list(oc.CALL_INDICES),
+                                                               "setups": bt_setups or list(bt.SETUPS), "combined": str(bt_mode).startswith("Combined")}),
                              daemon=True).start()
             running = True
     if running:
@@ -6430,11 +6458,16 @@ def _render_backtest_panel(state, kite):
         return
     st.success(bt.summary_text(res))
     s = res["summary"]
-    if s.get("trades"):
+    if not res["by_setup"].empty:
+        st.markdown("**By setup**")
+        st.dataframe(res["by_setup"], hide_index=True, width="stretch")
+    if s.get("trades") and (res["params"]["combined"] or len(res["by_setup"]) == 1):
         m = st.columns(5)
         m[0].metric("Trades", s["trades"]); m[1].metric("Wins", s["wins"]); m[2].metric("Losses", s["losses"])
         m[3].metric("Win rate", f"{s['win_rate_pct']:.1f}%"); m[4].metric("Net P&L / lot", f"{s['net_pnl_per_lot']:+,.0f}")
-    for title, key in (("By index", "by_index"), ("By exit reason", "by_exit"), ("By day", "by_day"), ("Data coverage", "coverage")):
+    tables = (("By index", "by_index"), ("By exit reason", "by_exit"), ("By day", "by_day")) \
+        if res["params"]["combined"] or len(res["by_setup"]) == 1 else ()      # separate books overlap: no merged tables
+    for title, key in (*tables, ("Data coverage", "coverage")):
         if not res[key].empty:
             st.markdown(f"**{title}**")
             st.dataframe(res[key], hide_index=True, width="stretch")
