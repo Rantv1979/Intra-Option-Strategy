@@ -34,10 +34,9 @@ INDEX_CONFIG = {
     "NIFTY": {"exchange": "NFO", "name": "NIFTY", "spot_key": "NSE:NIFTY 50", "step": 50},
     "BANKNIFTY": {"exchange": "NFO", "name": "BANKNIFTY", "spot_key": "NSE:NIFTY BANK", "step": 100},
     "SENSEX": {"exchange": "BFO", "name": "SENSEX", "spot_key": "BSE:SENSEX", "step": 100},
-    "FINNIFTY": {"exchange": "NFO", "name": "FINNIFTY", "spot_key": "NSE:NIFTY FIN SERVICE", "step": 50},
-    "MIDCPNIFTY": {"exchange": "NFO", "name": "MIDCPNIFTY", "spot_key": "NSE:NIFTY MID SELECT", "step": 25},
     "BANKEX": {"exchange": "BFO", "name": "BANKEX", "spot_key": "BSE:BANKEX", "step": 100},
 }
+# FINNIFTY and MIDCPNIFTY were dropped (Dec 2026): the 12-month Renko ORB backtest lost most there (about -1,000 of -1,700 net option points).
 # Every index above is scanned for trade calls in the background. "step" is only a starting value: load_contracts() replaces it
 # with the real strike gap read from Kite's contract list, so a wrong default cannot misplace the ATM strike.
 CALL_INDICES = tuple(INDEX_CONFIG)
@@ -1031,7 +1030,7 @@ SECTOR_AGREE = 0.6           # supporting check: at least this share of the sect
 MAX_STORED_CALLS = 20000     # calls kept in the history file (about a year at the daily caps)
 # Index-specific momentum scale: the 15-minute move needed (and the "do not chase" distance) is MOM_MIN_ROC_PCT x this number, so a
 # more volatile index needs a proportionally bigger move. Starting values (an assumption): tune them from your own call history.
-MOM_SCALE = {"NIFTY": 1.0, "SENSEX": 1.0, "BANKNIFTY": 1.3, "FINNIFTY": 1.15, "MIDCPNIFTY": 1.5, "BANKEX": 1.3}
+MOM_SCALE = {"NIFTY": 1.0, "SENSEX": 1.0, "BANKNIFTY": 1.3, "BANKEX": 1.3}
 
 
 def soft_needed(total):
