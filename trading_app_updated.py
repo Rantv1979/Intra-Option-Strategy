@@ -56,6 +56,7 @@ import premarket as pmk       # NSE pre-open (SECURITIES IN F&O) movers
 import live_feed as lf        # background Kite quote poller (read-only) behind the Live Market tab
 import market_context as mc   # VIX-implied ranges, Fibonacci pivots, sector heat, OPTION_ANALYSIS workbook import
 import hedge as hg             # index-option hedge structures and calendar spread
+import opening_candle_screener as ocs   # Screener (Opening Candle Strategy): first-candle Fib + pivot open, indices and F&O stocks
 
 # ------------------------------------------------------------------
 # Robust Yahoo Finance access layer.
@@ -7464,6 +7465,7 @@ if __name__ == "__main__":
             "📉 RSI Extreme",
             "📡 Live Market",
             "🌅 Pre-Market",
+            "🎯 Screener (Opening Candle Strategy)",
         ])
     
         # Tab 1: Dashboard
@@ -8116,6 +8118,13 @@ if __name__ == "__main__":
         except Exception as _tab_e:
             with tabs[8]:
                 st.error(f"Error rendering 'Pre-Market' tab: {_tab_e}")
+                st.code(traceback.format_exc())
+        try:
+            with tabs[9]:
+                ocs.render_tab(kite_mgr, oc.INDEX_CONFIG, FNO_STOCKS)
+        except Exception as _tab_e:
+            with tabs[9]:
+                st.error(f"Error rendering 'Screener (Opening Candle Strategy)' tab: {_tab_e}")
                 st.code(traceback.format_exc())
     except Exception as e:
         st.error(f"Application error: {str(e)}")
