@@ -1,22 +1,28 @@
-"""Screener (15-min Renko Breakout): first 15-minute range + Renko-brick breakout, 0.25-delta OTM index options, F&O stocks optional.
+"""Screener (15-min Renko Breakout): first 15-minute range + Renko-brick breakout, ATM or OTM index options, F&O stocks optional.
 
 Rules (CALL side shown; PUT is the exact mirror below the Low):
   1. First 15-minute candle (09:15-09:30) gives a High (H) and a Low (L). The Renko grid is anchored at that candle's close.
   2. From 09:30 price is watched on Renko bricks, built from 1-minute closes.
-       indices : brick = `brick_opt` option points / `delta`  (5 / 0.25 = 20 index points)
+       indices : brick = `brick_idx` index points (20 = the old 5 option points at 0.25 delta; kept in INDEX points so the entry
+                 signal is identical whether you buy the ATM or the OTM option)
        stocks  : brick = `brick_pct` % of the anchor price
   3. ENTRY = the first brick that CLOSES above H (buy CE) or below L (buy PE). Only until `entry_cutoff` (11:00).
      The fill is the close of the 1-minute bar that completed that brick, so nothing inside the entry bar is guessed.
-  4. STOP (`sl_mode`):
-       "prev5"  : beyond the extreme of the last CLOSED 5-minute candle before the entry, plus a small buffer
-                  (`sl_buffer_bricks` x brick). It is never tighter than `stop_bricks` bricks. This keeps the stop out of normal noise.
-       "brick"  : exactly `stop_bricks` bricks against the entry (the original 5 option points).
-     If the stop would be wider than `max_stop_bricks` bricks the trade is skipped (status WIDE_STOP): the risk is too big for the target.
-  5. TARGET = `target_bricks` bricks in favour (4 x 5 = 20 option points), or `target_rr` x the real risk if `target_rr` > 0.
+  4. OPTION: `moneyness` "ATM" (delta 0.50) or "OTM" (delta 0.25). Option P&L = index points x delta (estimate, see below).
+  5. SUPPORT / RESISTANCE on the 1-MINUTE chart (used when `sl_mode` / `tp_mode` = "sr", the default). Levels known at the entry bar's close:
+       - 1-minute swing highs / lows (a bar whose high / low beats `sr_pivot_n` bars on each side; it only counts once those bars have closed),
+       - the first-15-minute High / Low, today's high / low so far, the previous session's high / low (`sr_use_prev_day`).
+     Any level can be support or resistance depending on which side of the entry it sits (a broken level flips role).
+       STOP   = the NEAREST level behind the entry that gives at least `sr_min_risk_pct` % of price in risk, minus a buffer
+                (`sl_buffer_bricks` x brick). Nearest valid level wider than `sr_max_risk_pct` % -> trade skipped (WIDE_STOP).
+       TARGET = the NEAREST level ahead of the entry (minus `tp_buffer_bricks` x brick) that pays between `sr_min_rr` and `sr_max_rr` x
+                the risk. No such level (price at the day's extreme) -> `sr_fallback_rr` x risk. The `sl_src` / `tp_src` columns say which
+                kind of level was used ("range", "day", "prev_day", "swing", "min_risk", "rr_fallback").
+     Legacy modes stay available: sl_mode "prev5" (last closed 5-minute candle) or "brick"; tp_mode "bricks" (`target_bricks`, or `target_rr`).
   6. One trade per symbol per day. Anything open at `exit_time` (or after `max_hold_min`) closes at that bar's close (TIMED+ / TIMED-).
      A 1-minute bar that touches both stop and target is resolved by `tie` ("stop" = conservative default, "target", "skip").
 Costs: `cost_opt` option points per index trade, `cost_pct` % per stock trade, subtracted in the net_* columns.
-Option P&L is an estimate (index points x delta): no option history is used. Paper / research only, no orders are placed.
+Option P&L is an estimate (index points x a flat delta): no option history, theta, gamma or IV is used. Paper / research only, no orders are placed.
 Pure logic (evaluate_day, summaries) is separate from Kite fetching and the Streamlit tab (render_tab).
 """
 import math
@@ -30,13 +36,22 @@ import pandas as pd
 import opening_candle_screener as ocs
 from opening_candle_screener import IST, OPEN_M, CLOSE_M, _mins, _first_true
 
+DELTA_BY_MONEYNESS = {"ATM": 0.50, "OTM": 0.25}      # assumed delta of the option bought; an estimate, not a market quote
 DEFAULTS = dict(
     range_minutes=15,
-    brick_opt=5.0, delta=0.25,           # indices: one brick = brick_opt option points = brick_opt / delta index points
+    moneyness="ATM", delta=0.50,         # ATM 0.50 / OTM 0.25: option P&L = index points x delta
+    brick_idx=20.0,                      # indices: one brick = this many INDEX points (20 = the old 5 option pts at 0.25 delta)
     brick_pct=0.2,                       # stocks: one brick = this % of the anchor price
-    target_bricks=4.0, stop_bricks=1.0,  # 4 bricks = 20 option points, 1 brick = 5 option points on indices
-    target_rr=0.0,                       # > 0: target = target_rr x the real risk (overrides target_bricks)
-    sl_mode="prev5", sl_buffer_bricks=0.25, max_stop_bricks=5.0,
+    sl_mode="sr", tp_mode="sr",          # "sr" = 1-minute support / resistance; legacy: sl "prev5" / "brick", tp "bricks"
+    sl_buffer_bricks=0.25,               # stop sits this far beyond the level (prev5 mode: beyond the 5-minute candle extreme)
+    tp_buffer_bricks=0.10,               # target sits this far before the resistance / support, so a touch is enough to fill
+    sr_pivot_n=5,                        # a 1-minute swing high / low must beat this many bars on each side
+    sr_use_prev_day=True,                # add the previous session's high / low as levels
+    sr_min_risk_pct=0.10, sr_max_risk_pct=0.35,   # stop distance limits, % of price (skip if the nearest valid support is wider)
+    sr_min_rr=1.5, sr_max_rr=3.0, sr_fallback_rr=1.5,   # target must pay min..max x risk; fallback target = fallback x risk
+    target_bricks=4.0, stop_bricks=1.0,  # legacy ("bricks" / "brick" modes): 4 bricks target, 1 brick minimum stop
+    target_rr=0.0,                       # legacy: > 0 makes the "bricks" target = target_rr x the real risk
+    max_stop_bricks=5.0,                 # legacy ("prev5"): skip if the stop is wider than this many bricks
     entry_cutoff="11:00", exit_time="15:15", max_hold_min=0,
     tie="stop", cost_opt=2.0, cost_pct=0.02, skip_weekend=True,
 )
@@ -51,9 +66,56 @@ def renko_levels(anchor, brick, high, low):
     return up, dn
 
 
-def evaluate_day(day, p=None, index=False, live=False):
+def _pivots(a, n, high=True):
+    """Prices of swing highs (or lows) in `a`: a bar that beats `n` bars on the left (strictly) and `n` on the right.
+    Every pivot returned already has its `n` right-hand bars inside `a`, so nothing is confirmed by future data."""
+    a = np.asarray(a, float)
+    if n < 1 or len(a) < 2 * n + 1:
+        return []
+    w = np.lib.stride_tricks.sliding_window_view(a, 2 * n + 1)
+    c = w[:, n]
+    ok = (c > w[:, :n].max(axis=1)) & (c >= w[:, n + 1:].max(axis=1)) if high else (c < w[:, :n].min(axis=1)) & (c <= w[:, n + 1:].min(axis=1))
+    return [float(x) for x in c[ok]]
+
+
+def sr_levels(day, upto, p, H, L, prev_day=None):
+    """Support / resistance candidates [(price, source)] known at the close of bar `upto` (position in `day`; later bars are never read).
+    Sources: range (first-15-minute H / L), day (high / low so far), prev_day (previous session high / low), swing (1-minute pivots)."""
+    hi, lo = day["high"].to_numpy(float)[:upto + 1], day["low"].to_numpy(float)[:upto + 1]
+    out = [(float(H), "range"), (float(L), "range"), (float(hi.max()), "day"), (float(lo.min()), "day")]
+    seq_h, seq_l = hi, lo
+    if p.get("sr_use_prev_day") and prev_day is not None and len(prev_day):
+        ph, pl = prev_day["high"].to_numpy(float), prev_day["low"].to_numpy(float)
+        out += [(float(ph.max()), "prev_day"), (float(pl.min()), "prev_day")]
+        seq_h, seq_l = np.concatenate([ph, hi]), np.concatenate([pl, lo])
+    n = int(p["sr_pivot_n"])
+    out += [(x, "swing") for x in _pivots(seq_h, n, True)] + [(x, "swing") for x in _pivots(seq_l, n, False)]
+    return out
+
+
+def sr_stop(long, fill, levels, brick, p):
+    """Nearest level behind the entry that leaves at least `sr_min_risk_pct` of risk after the buffer. Returns (stop, source)."""
+    buf, min_r = p["sl_buffer_bricks"] * brick, fill * p["sr_min_risk_pct"] / 100.0
+    cand = [((fill - (lv - buf)) if long else ((lv + buf) - fill), lv, src) for lv, src in levels if (lv < fill if long else lv > fill)]
+    cand = [c for c in cand if c[0] >= min_r - 1e-9]
+    if not cand:
+        return (fill - min_r if long else fill + min_r), "min_risk"
+    risk, lv, src = min(cand, key=lambda c: c[0])
+    return (lv - buf if long else lv + buf), src
+
+
+def sr_target(long, fill, risk, levels, brick, p):
+    """Nearest level ahead of the entry (less a small buffer) that pays between `sr_min_rr` and `sr_max_rr` x risk, else the fallback R. Returns (reward, source)."""
+    tbuf = p["tp_buffer_bricks"] * brick
+    cand = [(((lv - tbuf) - fill) if long else (fill - (lv + tbuf)), src) for lv, src in levels if (lv > fill if long else lv < fill)]
+    cand = [c for c in cand if p["sr_min_rr"] * risk - 1e-9 <= c[0] <= p["sr_max_rr"] * risk + 1e-9]
+    return min(cand, key=lambda c: c[0]) if cand else (p["sr_fallback_rr"] * risk, "rr_fallback")
+
+
+def evaluate_day(day, p=None, index=False, live=False, prev_day=None):
     """One symbol, one session. `day`: DataFrame ts/open/high/low/close, 1-minute bars from 09:15.
     `live`=True while the session is running (no forced time exit: an open trade shows as OPEN, no entry yet as WAITING).
+    `prev_day`: the previous session's 1-minute bars (optional), only used for its high / low and its swing levels.
     Returns (result_dict, None) when the day has a valid range, else (None, reason)."""
     p = {**DEFAULTS, **(p or {})}
     if day is None or day.empty:
@@ -71,7 +133,7 @@ def evaluate_day(day, p=None, index=False, live=False):
         return None, "range_incomplete"
     H, L = float(first["high"].max()), float(first["low"].min())
     anchor = float(first["close"].iloc[-1])
-    brick = p["brick_opt"] / p["delta"] if index else anchor * p["brick_pct"] / 100.0
+    brick = p["brick_idx"] if index else anchor * p["brick_pct"] / 100.0
     if brick <= 0 or p["delta"] <= 0:
         return None, "bad_settings"
     lvl_up, lvl_dn = renko_levels(anchor, brick, H, L)
@@ -79,7 +141,8 @@ def evaluate_day(day, p=None, index=False, live=False):
                 trigger_up=round(lvl_up, 2), trigger_dn=round(lvl_dn, 2), side="", entry=np.nan, stop=np.nan, target=np.nan,
                 prev5_high=np.nan, prev5_low=np.nan, risk_opt=np.nan, reward_opt=np.nan, rr=np.nan,
                 entry_time="", exit=np.nan, exit_hm="", status="", pts=0.0, pnl_pct=0.0,
-                est_option_pts=np.nan, net_opt_pts=np.nan, net_pct=np.nan)
+                est_option_pts=np.nan, net_opt_pts=np.nan, net_pct=np.nan,
+                option=(p["moneyness"] if index else ""), delta=(p["delta"] if index else np.nan), sl_src="", tp_src="")
     if rest.empty:
         return {**base, "status": "WAITING"}, None
     hi, lo, cl = rest["high"].to_numpy(float), rest["low"].to_numpy(float), rest["close"].to_numpy(float)
@@ -100,24 +163,35 @@ def evaluate_day(day, p=None, index=False, live=False):
         return None, "no_prev5_candle"
     p5_hi, p5_lo = float(p5["high"].max()), float(p5["low"].min())
     buf = p["sl_buffer_bricks"] * brick
-    if long:
+    levels = sr_levels(day, int(rest.index[it]), p, H, L, prev_day) if "sr" in (p["sl_mode"], p["tp_mode"]) else []
+    sl_src = tp_src = ""
+    if p["sl_mode"] == "sr":
+        stop, sl_src = sr_stop(long, fill, levels, brick, p)
+    elif long:
         stop = fill - p["stop_bricks"] * brick
         if p["sl_mode"] == "prev5":
             stop = min(stop, p5_lo - buf)
-        risk = fill - stop
     else:
         stop = fill + p["stop_bricks"] * brick
         if p["sl_mode"] == "prev5":
             stop = max(stop, p5_hi + buf)
-        risk = stop - fill
-    reward = p["target_rr"] * risk if p["target_rr"] > 0 else p["target_bricks"] * brick
+    risk = (fill - stop) if long else (stop - fill)
+    if p["tp_mode"] == "sr":
+        reward, tp_src = sr_target(long, fill, risk, levels, brick, p)
+    else:
+        reward = p["target_rr"] * risk if p["target_rr"] > 0 else p["target_bricks"] * brick
+        tp_src = "bricks"
     tgt = fill + reward if long else fill - reward
     d = p["delta"] if index else float("nan")
     base.update(side="LONG / CE" if long else "SHORT / PE", entry=round(fill, 2), stop=round(stop, 2), target=round(tgt, 2),
                 prev5_high=round(p5_hi, 2), prev5_low=round(p5_lo, 2),
                 risk_opt=round(risk * d, 2) if index else np.nan, reward_opt=round(reward * d, 2) if index else np.nan,
-                rr=round(reward / risk, 2), entry_time=(rest["ts"].iloc[it] + pd.Timedelta(minutes=1)).strftime("%H:%M"))
-    if p["max_stop_bricks"] and risk > p["max_stop_bricks"] * brick + 1e-9:
+                rr=round(reward / risk, 2), sl_src=sl_src, tp_src=tp_src, entry_time=(rest["ts"].iloc[it] + pd.Timedelta(minutes=1)).strftime("%H:%M"))
+    if p["sl_mode"] == "sr":
+        too_wide = bool(p["sr_max_risk_pct"]) and risk > fill * p["sr_max_risk_pct"] / 100.0 + 1e-9
+    else:
+        too_wide = bool(p["max_stop_bricks"]) and risk > p["max_stop_bricks"] * brick + 1e-9
+    if too_wide:
         return {**base, "status": "WIDE_STOP"}, None
     j0 = it + 1
     if j0 >= len(hi):
@@ -181,9 +255,10 @@ def run_backtest(kite, items, p, days=365, progress=None, stop=lambda: False, pa
         if minutes.empty:
             notes.append(f"{name}: no history returned")
             continue
-        per_day, counts = ocs._split_days(minutes), {}
+        per_day, counts, prev = ocs._split_days(minutes), {}, None
         for d, g in per_day.items():
-            res, why = evaluate_day(g, p, is_idx, live=False)
+            res, why = evaluate_day(g, p, is_idx, live=False, prev_day=prev)
+            prev = g
             if res is None:
                 counts[why] = counts.get(why, 0) + 1
             elif res["status"] in SKIP_STATUSES:
@@ -221,7 +296,8 @@ def run_latest(kite, items, p, progress=None, stop=lambda: False, pace=0.36):
         per_day = ocs._split_days(minutes)
         d = max(per_day)
         live = d == now.date() and now.hour * 60 + now.minute < CLOSE_M + 1
-        res, _ = evaluate_day(per_day[d], p, is_idx, live=live)
+        before = [k for k in per_day if k < d]
+        res, _ = evaluate_day(per_day[d], p, is_idx, live=live, prev_day=per_day[max(before)] if before else None)
         if res:
             rows.append({"symbol": name, "type": "Index" if is_idx else "Stock", "date": d, **res})
     return {"rows": pd.DataFrame(rows), "notes": notes, "session": rows[0]["date"] if rows else None}
@@ -270,8 +346,9 @@ def streaks(trades):
 def render_tab(kite_mgr, index_config, stock_symbols):
     import streamlit as st
     st.subheader("Screener (15-min Renko Breakout)")
-    st.caption("First 15-minute range, then the first Renko brick that closes beyond it. 0.25-delta OTM options on indices; F&O stocks optional. "
-               "Kite 1-minute history only: option P&L is an index-points x delta estimate. Paper / research only: no orders are placed.")
+    st.caption("First 15-minute range, then the first Renko brick that closes beyond it. Stop and target sit on 1-minute support / resistance. "
+               "ATM or OTM index options; F&O stocks optional. Kite 1-minute history only: option P&L is an index-points x delta estimate. "
+               "Paper / research only: no orders are placed.")
     if not (getattr(kite_mgr, "is_authenticated", False) and getattr(kite_mgr, "kite", None) is not None):
         st.info("Log in to Kite Connect in the sidebar: this screener reads Kite's 1-minute history.")
         return
@@ -293,27 +370,40 @@ def render_tab(kite_mgr, index_config, stock_symbols):
     with st.expander("Strategy settings", expanded=False):
         p = dict(D)
         a, b, c, d = st.columns(4)
-        p["brick_opt"] = a.number_input("Index brick (option pts)", 1.0, 50.0, float(D["brick_opt"]), 0.5, key="rk_bo")
-        p["delta"] = b.number_input("Option delta (OTM)", 0.05, 0.9, float(D["delta"]), 0.05, key="rk_dl")
-        p["brick_pct"] = c.number_input("Stock brick (% of price)", 0.02, 2.0, float(D["brick_pct"]), 0.02, key="rk_bp")
-        p["range_minutes"] = d.selectbox("Opening range (min)", [5, 15, 30], 1, key="rk_rm")
+        p["moneyness"] = a.selectbox("Option bought", list(DELTA_BY_MONEYNESS), 0, key="rk_mny",
+                                     help="ATM (delta 0.50) moves about twice as many option points per index point as OTM (0.25), so the fixed cost per trade is a smaller share of the move.")
+        p["delta"] = b.number_input("Assumed delta", 0.05, 0.95, float(DELTA_BY_MONEYNESS[p["moneyness"]]), 0.05, key="rk_dl_" + p["moneyness"],
+                                    help="Option P&L = index points x this delta. It is an assumption, not a market quote.")
+        p["brick_idx"] = c.number_input("Index brick (index pts)", 2.0, 200.0, float(D["brick_idx"]), 2.0, key="rk_bi",
+                                        help="Entry grid only. 20 index points = the old 5 option points at 0.25 delta.")
+        p["brick_pct"] = d.number_input("Stock brick (% of price)", 0.02, 2.0, float(D["brick_pct"]), 0.02, key="rk_bp")
         a, b, c, d = st.columns(4)
-        p["target_bricks"] = a.number_input("Target (bricks)", 0.5, 20.0, float(D["target_bricks"]), 0.5, key="rk_tb")
-        p["stop_bricks"] = b.number_input("Minimum stop (bricks)", 0.25, 10.0, float(D["stop_bricks"]), 0.25, key="rk_sb")
-        p["target_rr"] = c.number_input("Target = x real risk (0 = use bricks)", 0.0, 10.0, float(D["target_rr"]), 0.5, key="rk_rr",
-                                        help="Set 4 to keep a 4:1 reward-to-risk even when the stop is widened by the 5-minute candle.")
-        p["tie"] = d.selectbox("Bar touches stop AND target", ["stop", "target", "skip"], key="rk_tie",
-                               help="stop = count a loss (conservative); target = count a win; skip = drop the trade as ambiguous.")
-        a, b, c, d = st.columns(4)
-        p["sl_mode"] = a.selectbox("Stop placement", ["prev5", "brick"], key="rk_slm",
-                                   help="prev5 = beyond the last closed 5-minute candle + buffer (never tighter than the minimum stop). "
-                                        "brick = exactly the minimum stop in bricks.")
-        p["sl_buffer_bricks"] = b.number_input("5-min stop buffer (bricks)", 0.0, 2.0, float(D["sl_buffer_bricks"]), 0.05, key="rk_buf")
-        p["max_stop_bricks"] = c.number_input("Skip if stop wider than (bricks, 0 = off)", 0.0, 20.0, float(D["max_stop_bricks"]), 0.5, key="rk_ms")
-        p["entry_cutoff"] = d.text_input("Entry until (HH:MM)", D["entry_cutoff"], key="rk_cut")
+        p["range_minutes"] = a.selectbox("Opening range (min)", [5, 15, 30], 1, key="rk_rm")
+        p["sl_mode"] = b.selectbox("Stop placement", ["sr", "prev5", "brick"], 0, key="rk_slm",
+                                   help="sr = nearest 1-minute support / resistance behind the entry. prev5 = last closed 5-minute candle. brick = fixed minimum stop.")
+        p["tp_mode"] = c.selectbox("Target placement", ["sr", "bricks"], 0, key="rk_tpm",
+                                   help="sr = nearest 1-minute level ahead that pays at least the minimum R. bricks = fixed number of bricks (or x risk).")
+        p["sl_buffer_bricks"] = d.number_input("Stop buffer (bricks)", 0.0, 2.0, float(D["sl_buffer_bricks"]), 0.05, key="rk_buf")
+        if "sr" in (p["sl_mode"], p["tp_mode"]):
+            a, b, c, d = st.columns(4)
+            p["sr_pivot_n"] = a.number_input("Swing strength (1-min bars each side)", 2, 20, int(D["sr_pivot_n"]), 1, key="rk_pn")
+            p["sr_min_risk_pct"] = b.number_input("Min stop (% of price)", 0.01, 2.0, float(D["sr_min_risk_pct"]), 0.01, key="rk_mnr")
+            p["sr_max_risk_pct"] = c.number_input("Skip if stop wider than (% of price, 0 = off)", 0.0, 5.0, float(D["sr_max_risk_pct"]), 0.05, key="rk_mxr")
+            p["tp_buffer_bricks"] = d.number_input("Target buffer (bricks)", 0.0, 2.0, float(D["tp_buffer_bricks"]), 0.05, key="rk_tbuf")
+            a, b, c, d = st.columns(4)
+            p["sr_min_rr"] = a.number_input("Min reward : risk", 0.5, 10.0, float(D["sr_min_rr"]), 0.25, key="rk_mnrr")
+            p["sr_max_rr"] = b.number_input("Max reward : risk", 0.5, 20.0, float(D["sr_max_rr"]), 0.25, key="rk_mxrr")
+            p["sr_fallback_rr"] = c.number_input("Fallback R (no level in range)", 0.5, 10.0, float(D["sr_fallback_rr"]), 0.25, key="rk_fbrr")
+            p["sr_use_prev_day"] = d.checkbox("Include previous-day high / low", bool(D["sr_use_prev_day"]), key="rk_pd")
+        if p["sl_mode"] != "sr" or p["tp_mode"] != "sr":
+            a, b, c, d = st.columns(4)
+            p["stop_bricks"] = a.number_input("Legacy: minimum stop (bricks)", 0.25, 10.0, float(D["stop_bricks"]), 0.25, key="rk_sb")
+            p["target_bricks"] = b.number_input("Legacy: target (bricks)", 0.5, 20.0, float(D["target_bricks"]), 0.5, key="rk_tb")
+            p["target_rr"] = c.number_input("Legacy: target = x real risk (0 = bricks)", 0.0, 10.0, float(D["target_rr"]), 0.5, key="rk_rr")
+            p["max_stop_bricks"] = d.number_input("Legacy: skip if stop wider than (bricks, 0 = off)", 0.0, 20.0, float(D["max_stop_bricks"]), 0.5, key="rk_ms")
         a, b, c, d = st.columns(4)
         p["cost_opt"] = a.number_input("Index cost (option pts / trade)", 0.0, 10.0, float(D["cost_opt"]), 0.25, key="rk_co",
-                                       help="Round trip: spread + brokerage + taxes, in option points.")
+                                       help="Brokerage, taxes and slippage per round trip, in option points. It is a guess: check it against your own contract notes.")
         p["cost_pct"] = b.number_input("Stock cost (% / trade)", 0.0, 0.5, float(D["cost_pct"]), 0.005, key="rk_cp")
         p["exit_time"] = c.text_input("Time exit (HH:MM)", D["exit_time"], key="rk_exit")
         p["max_hold_min"] = d.number_input("Time stop (min, 0 = off)", 0, 240, int(D["max_hold_min"]), 5, key="rk_hold")
@@ -368,12 +458,13 @@ def _show_latest(st, res):
     st.markdown(f"**Latest session: {res['session']}**  ·  {len(df)} symbols")
     order = {"OPEN": 0, "WAITING": 1, "WIN": 2, "LOSS": 3, "TIMED+": 4, "TIMED-": 4, "WIDE_STOP": 5, "NO_ENTRY": 6, "AMBIG": 7}
     df = df.assign(_o=df["status"].map(order)).sort_values(["_o", "symbol"]).drop(columns="_o")
-    cols = ["symbol", "type", "status", "side", "range_high", "range_low", "brick", "trigger_up", "trigger_dn", "entry", "stop", "target",
-            "risk_opt", "reward_opt", "rr", "prev5_high", "prev5_low", "entry_time", "exit", "exit_hm", "pts", "est_option_pts", "net_opt_pts", "net_pct"]
+    cols = ["symbol", "type", "status", "side", "option", "range_high", "range_low", "brick", "trigger_up", "trigger_dn", "entry", "stop", "target",
+            "sl_src", "tp_src", "risk_opt", "reward_opt", "rr", "entry_time", "exit", "exit_hm", "pts", "est_option_pts", "net_opt_pts", "net_pct"]
     st.dataframe(df[cols], hide_index=True, width="stretch")
     st.download_button("⬇️ Download (CSV)", df.to_csv(index=False).encode("utf-8"), "renko_orb_latest.csv", "text/csv", key="rk_dl_latest")
     st.caption("WAITING = range set, no brick has closed beyond it yet (trigger_up / trigger_dn are the prices to watch). OPEN = entered, stop and target not hit. "
-               "WIDE_STOP = breakout found but the 5-minute-candle stop is wider than allowed, so skipped. NO_ENTRY = entry window closed without a breakout.")
+               "WIDE_STOP = breakout found but the nearest valid support / resistance stop is wider than allowed, so skipped. NO_ENTRY = entry window closed without a breakout. "
+               "sl_src / tp_src = the kind of level the stop / target sits on.")
 
 
 def _show_backtest(st, res):
@@ -383,8 +474,12 @@ def _show_backtest(st, res):
         st.warning("No trades found. Widen the entry window, raise 'Skip if stop wider than', or lengthen the history.")
         return
     s = summarize(t)
-    st.markdown(f"**Renko ORB** · stop: {pr['sl_mode']} (buffer {pr['sl_buffer_bricks']} brick, max {pr['max_stop_bricks'] or 'any'} bricks) · "
-                f"costs: {pr['cost_opt']} option pts per index trade, {pr['cost_pct']}% per stock trade · tie rule: {pr['tie']}")
+    cap = (f"max {pr['sr_max_risk_pct'] or 'any'}% of price" if pr["sl_mode"] == "sr" else f"max {pr['max_stop_bricks'] or 'any'} bricks")
+    st.markdown(f"**Renko ORB** · option: {pr['moneyness']} (delta {pr['delta']}) · stop: {pr['sl_mode']} (buffer {pr['sl_buffer_bricks']} brick, {cap}) · "
+                f"target: {pr['tp_mode']} · costs: {pr['cost_opt']} option pts per index trade, {pr['cost_pct']}% per stock trade · tie rule: {pr['tie']}")
+    if "tp_src" in t and (t["tp_src"] == "rr_fallback").any():
+        st.caption(f"{100.0 * (t['tp_src'] == 'rr_fallback').mean():.0f}% of targets had no support / resistance level in range and used the fallback R "
+                   f"(see the tp_src column).")
     m = st.columns(6)
     m[0].metric("Trades", s["trades"]); m[1].metric("Target hit (wins)", s["wins"]); m[2].metric("Stopped (losses)", s["losses"])
     m[3].metric("Win rate (target)", f"{s['win_rate_target']:.1f}%")
