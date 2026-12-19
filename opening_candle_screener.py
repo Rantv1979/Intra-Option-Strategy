@@ -38,6 +38,9 @@ DEFAULTS = dict(
     stock_target_pct=0.5,                # stocks: target as % of the entry price
     entry_cutoff="11:00", exit_time="15:15",
     reverse=False, stop_scale=1.0, tie="stop", max_hold_min=0, skip_weekend=True,
+    entry_mode="touch",       # "touch" = old rule | "confirm" = fill at the CLOSE of the touch bar, judge from the next bar
+    stop_rr=0.0,              # >0: stop distance = stop_rr x target distance (1.0 = 1:1) instead of the fixed index-point stop
+    min_reward_cost_x=0.0,    # >0: skip the trade if option reward < this many times the cost
     cost_opt=2.0, cost_pct=0.02, max_index_trades=0, stop_after_losses=0,
 )
 
@@ -49,7 +52,10 @@ PRESETS = {
     "Reverse (suggested)": {**DEFAULTS, "reverse": True, "entry_fib": 0.5, "stop_fib": 0.618, "near_pct": 0.08,
                             "min_range_pct": 0.22, "entry_cutoff": "09:30", "max_index_trades": 2, "stop_after_losses": 2},
 }
-PRESET_INDICES = {"Original (screenshot)": None, "Reverse (suggested)": ["BANKNIFTY", "SENSEX", "BANKEX"]}
+PRESETS["Reverse v2 (confirmed entry)"] = {**PRESETS["Reverse (suggested)"], "entry_mode": "confirm", "stop_rr": 1.0,
+                                          "min_reward_cost_x": 3.0, "tie": "stop"}
+PRESET_INDICES = {"Original (screenshot)": None, "Reverse (suggested)": ["BANKNIFTY", "SENSEX", "BANKEX"],
+                  "Reverse v2 (confirmed entry)": ["BANKNIFTY", "SENSEX", "BANKEX", "NIFTY"]}
 
 
 def _mins(hhmm):
@@ -119,11 +125,32 @@ def evaluate_day(day, prev_hlc, p=None, index=False, live=False):
     if ie is None:
         waiting = live and mins[-1] < cutoff_m
         return {**base, "status": "WAITING" if waiting else "NO_ENTRY"}, None
+    t_mask_off = True
+    if p["entry_mode"] == "confirm":
+        # Fill at the CLOSE of the bar that touched the entry. Order inside that bar is unknown, so nothing in it is judged.
+        fill = float(cl[ie])
+        if (red and fill < entry) or ((not red) and fill > entry):          # touched the level but closed back through it
+            return {**base, "status": "NO_ENTRY"}, None
+        ie += 1
+        if ie >= len(hi):
+            return {**base, "status": "WAITING" if live else "NO_ENTRY"}, None
+        entry = fill
+        if p["reverse"]:
+            tgt = old_stop
+            if (t_short and tgt > entry) or ((not t_short) and tgt < entry):   # price already ran past the target: chasing
+                return {**base, "status": "NO_ENTRY"}, None
+            stop_d = abs(tgt - entry) * p["stop_rr"] if p["stop_rr"] > 0 else tpts * p["stop_scale"]
+            stop = entry + stop_d if t_short else entry - stop_d
+        if index and p["min_reward_cost_x"] > 0 and abs(tgt - entry) * p["delta"] < p["min_reward_cost_x"] * p["cost_opt"]:
+            return {**base, "status": "NO_ENTRY"}, None
+        base.update(entry=round(entry, 2), stop=round(stop, 2), target=round(tgt, 2))
+        t_mask_off = False                                                   # the new entry bar is clean: target counts from it
     n = len(hi) - ie
     big = n + 1
     s_mask = (hi[ie:] >= stop) if t_short else (lo[ie:] <= stop)
     t_mask = (lo[ie:] <= tgt) if t_short else (hi[ie:] >= tgt)
-    t_mask[0] = False                                                    # order inside the entry bar is unknown
+    if t_mask_off:
+        t_mask[0] = False                                                # touch mode: order inside the entry bar is unknown
     x_mask = mins[ie:] >= exit_m
     if p["max_hold_min"]:
         x_mask = x_mask | (mins[ie:] >= mins[ie] + int(p["max_hold_min"]))
@@ -435,6 +462,12 @@ def render_tab(kite_mgr, index_config, stock_symbols):
         p["cost_pct"] = b.number_input("Stock cost (% / trade)", 0.0, 0.5, float(P["cost_pct"]), 0.005, key="oc_cp" + k)
         p["max_index_trades"] = c.number_input("Max index trades / day (0 = off)", 0, 6, int(P["max_index_trades"]), key="oc_mt" + k)
         p["stop_after_losses"] = d.number_input("Stop after N index losses (0 = off)", 0, 6, int(P["stop_after_losses"]), key="oc_sl" + k)
+        a, b, c = st.columns(3)
+        p["entry_mode"] = a.selectbox("Entry fill", ["touch", "confirm"], ["touch", "confirm"].index(P["entry_mode"]), key="oc_em" + k,
+                                      help="touch = fill inside the bar that touches the level (stop in that bar counts, target does not). "
+                                           "confirm = fill at that bar's close and judge only the bars after it (no guessing).")
+        p["stop_rr"] = b.number_input("Stop = x target distance (0 = fixed)", 0.0, 3.0, float(P["stop_rr"]), 0.1, key="oc_rr" + k)
+        p["min_reward_cost_x"] = c.number_input("Min reward / cost (x, 0 = off)", 0.0, 10.0, float(P["min_reward_cost_x"]), 0.5, key="oc_rc" + k)
         a, b, c = st.columns(3)
         p["stock_target_pct"] = a.number_input("Stock target (% of price)", 0.1, 5.0, float(P["stock_target_pct"]), 0.1, key="oc_stp" + k)
         p["exit_time"] = b.text_input("Time exit (HH:MM)", P["exit_time"], key="oc_exit" + k)
