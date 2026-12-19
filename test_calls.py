@@ -10,7 +10,8 @@ def check(name, cond):
     OK.append(name)
 
 # ---------------------------------------------------------------- indices and step
-check("six indices are scanned for calls", set(oc.CALL_INDICES) == {"NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY", "BANKEX"})
+check("four indices are scanned for calls (FINNIFTY and MIDCPNIFTY dropped)", set(oc.CALL_INDICES) == {"NIFTY", "BANKNIFTY", "SENSEX", "BANKEX"})
+check("dropped indices are gone from the config and the momentum scale", not ({"FINNIFTY", "MIDCPNIFTY"} & (set(oc.INDEX_CONFIG) | set(oc.MOM_SCALE))))
 check("every scanned index has a momentum scale", all(i in oc.MOM_SCALE for i in oc.CALL_INDICES))
 rows = [{"strike": float(k), "expiry": dt.date(2026, 12, 8), "instrument_type": "CE"} for k in list(range(24000, 25000, 100)) + list(range(25000, 26001, 25)) + list(range(26100, 27000, 100))]
 check("strike step is read from the middle strikes, not the wide far strikes", oc.infer_step(pd.DataFrame(rows)) == 25)
@@ -27,9 +28,9 @@ def candles(step_pct, n=40):
 now_m = dt.datetime(2026, 12, 2, 12, 40)
 cs = candles(0.05)                                     # 0.15% per 15 minutes
 nifty = oc.momentum_view(cs, now_m, oc.MOM_SCALE["NIFTY"])
-midcp = oc.momentum_view(cs, now_m, oc.MOM_SCALE["MIDCPNIFTY"])
+bnf = oc.momentum_view(cs, now_m, oc.MOM_SCALE["BANKNIFTY"])
 check("NIFTY: 0.15% in 15 min is momentum", nifty["direction"] == "BULLISH" and abs(nifty["min_roc"] - 0.12) < 1e-9)
-check("MIDCPNIFTY needs a bigger move (0.18%)", midcp["direction"] == "NONE" and abs(midcp["min_roc"] - 0.18) < 1e-9 and "0.18%" in midcp["reason"])
+check("BANKNIFTY needs a bigger move (0.156%)", bnf["direction"] == "NONE" and abs(bnf["min_roc"] - 0.156) < 1e-9)
 check("open change and ATR are reported", nifty["open_chg_pct"] > 0 and nifty["atr_pct"] > 0)
 check("bad scale falls back to 1", oc.momentum_view(cs, now_m, 0)["min_roc"] == oc.MOM_MIN_ROC_PCT)
 
